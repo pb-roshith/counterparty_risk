@@ -5,10 +5,29 @@ counterparty methodology. They must be calibrated before use with bank data.
 """
 from __future__ import annotations
 
+from app.configuration.formulas import add_context, custom_expression, definitions, evaluate, expression_env, param as P, replaced_terms, resolve as R, text as T, use_context
+
 
 MODEL_VERSION = "synthetic-category-2.0"
 CATEGORIES = ("Credit", "Default", "Exposure", "Contagion", "Recovery", "Country", "Sector",
               "Operational", "Liquidity", "Ownership", "Supplier", "Customer", "Funding", "Legal", "Collateral")
+# Overall-risk components that are plain averages of category scores (network risk is scored from relationships).
+COMPONENT_CATEGORIES = {"standalone": ("Credit", "Default", "Liquidity"),
+                        "concentration": ("Exposure", "Supplier", "Customer"),
+                        "event": ("Operational", "Legal")}
+
+
+_SLOT_PREFIX = {"Credit": "credit.", "Contagion": "contagion_cat.", "Operational": "operational.",
+                "Liquidity": "liquidity.", "Ownership": "ownership.", "Supplier": "supplier.", "Customer": "customer.",
+                "Funding": "funding.", "Legal": "legal.", "Collateral": "collateral."}
+
+
+def build_context(metrics: dict, categories: dict | None = None, **components: float) -> dict:
+    """Values a formula term can be pointed at, for one counterparty."""
+    context = {f"var:{key}": value for key, value in metrics.items() if isinstance(value, (int, float))}
+    context.update({f"cat:{name}": row["score"] for name, row in (categories or {}).items()})
+    context.update({f"comp:{key}": value for key, value in components.items()})
+    return context
 
 
 def cap(value: float) -> float:
@@ -20,41 +39,229 @@ def ratio(numerator: float, denominator: float) -> float:
 
 
 def level(score: float) -> str:
-    return "LOW" if score < 20 else "MODERATE" if score < 60 else "HIGH" if score < 80 else "CRITICAL"
+    return ("LOW" if score < P("band.level.moderate") else "MODERATE" if score < P("band.level.high")
+            else "HIGH" if score < P("band.level.critical") else "CRITICAL")
+
+
+def fmt(value: float, digits: int = 2) -> str:
+    """Display a workout number without trailing zeros or exponent notation."""
+    text = f"{value:.{digits}f}".rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
+class Workout:
+    """Records each intermediate value of a formula so the card can show its arithmetic."""
+
+    def __init__(self) -> None:
+        self.steps: list[dict[str, str]] = []
+
+    def step(self, label: str, work: str, value: float, digits: int = 2, inputs: list[dict] | None = None) -> float:
+        row: dict = {"label": label, "work": work, "result": fmt(value, digits)}
+        if inputs:
+            row["children"] = inputs
+        self.steps.append(row)
+        return value
+
+    def note(self, label: str, work: str, result: str) -> None:
+        """A non-numeric conclusion, such as a trend or a threshold status."""
+        self.steps.append({"label": label, "work": work, "result": result})
+
+
+VARIABLES = {
+    "ead": "Exposure at default (EAD)", "revenue": "Annual revenue", "debt": "Total debt", "cash": "Cash and equivalents",
+    "ebitda": "EBITDA (earnings before interest, tax, depreciation, amortisation)", "limit": "Approved credit limit",
+    "interest_cover": "Interest cover (EBITDA ÷ interest expense)", "covenant_headroom": "Covenant headroom (share of covenant limit unused)",
+    "pd": "Probability of default (PD)", "short_term_debt": "Short-term debt", "current_ratio": "Current ratio (current assets ÷ current liabilities)",
+    "connected_exposure": "Exposure to connected counterparties", "dependency_score": "Dependency score",
+    "estimated_recovery": "Estimated recovery", "country_risk_index": "Country risk index", "sector_stress_index": "Sector stress index",
+    "incident_rate": "Incident rate score", "critical_dependency": "Critical dependency score", "owner_share": "Largest owner share score",
+    "ownership_complexity": "Ownership complexity score", "supplier_share": "Supplier concentration share",
+    "replacement_months": "Months to replace key supplier", "customer_revenue_share": "Customer revenue concentration share",
+    "overdue_receivables_share": "Overdue receivables share", "legal_claims": "Legal claims amount", "open_case_index": "Open case index",
+    "collateral": "Eligible collateral", "collateral_haircut": "Collateral haircut",
+    "assets": "Total assets", "liabilities": "Total liabilities", "lgd": "Loss given default (LGD)",
+    "collateral_market_value": "Collateral market value", "outstanding": "Facility outstanding balance",
+    "undrawn": "Facility undrawn amount", "ccf": "Credit conversion factor (CCF)",
+    "connected_ead": "EAD of connected counterparties", "applicable_limit": "Applicable credit limit",
+}
+
+
+def _workout_formulas(v: dict[str, float]) -> dict[str, tuple[str, Workout, float]]:
+    """Each category's formula, its step-by-step workout, and the raw (pre-clip) score."""
+    ead, revenue, debt, cash, ebitda = v["ead"], v["revenue"], v["debt"], v["cash"], v["ebitda"]
+    formulas = {}
+
+    def var(*keys: str) -> list[dict]:
+        """Leaf drill-down rows: the stored demo value behind each named input."""
+        return [{"label": T(f"text.var.{key}") if f"text.var.{key}" in definitions() else key, "work": f"input {key}", "result": fmt(v[key], 4)}
+                for key in keys if key in v]
+
+    def category(name: str, formula: str, build) -> None:
+        workout = Workout()
+        raw = build(workout)
+        for term, source in replaced_terms(_SLOT_PREFIX.get(name, "~")):
+            workout.note("Replaced input", f"{term} is taken from {source} instead of its default", source)
+        group, custom = f"cat.{name.lower()}", custom_expression(f"cat.{name.lower()}")
+        if custom:
+            try:
+                raw = evaluate(custom, expression_env({}), group)
+                workout = Workout()
+                workout.step(f"{name} risk (custom formula)", custom, cap(raw))
+                formula = custom
+            except ValueError as error:
+                workout.note("Custom formula not used", f"{error}; the default formula was used for this counterparty", "default")
+        formulas[name] = (formula, workout, raw)
+
+    def credit(w: Workout) -> float:
+        net_debt = w.step("Net debt", f"max(0, debt − cash) = max(0, {fmt(debt)} − {fmt(cash)})", max(0, debt - cash),
+                          inputs=var("debt", "cash"))
+        leverage = w.step("Net debt / EBITDA", f"{fmt(net_debt)} ÷ {fmt(ebitda)}" + (" (EBITDA ≤ 0, so 0)" if ebitda <= 0 else ""),
+                          ratio(net_debt, ebitda), 4,
+                          inputs=[{"label": "Net debt", "work": "from step 1", "result": fmt(net_debt)}, *var("ebitda")])
+        lev_cap, cover_floor, cov_ref = P("credit.leverage_cap"), P("credit.cover_floor"), P("credit.covenant_ref")
+        w1, w2, w3 = P("credit.w_leverage"), P("credit.w_cover"), P("credit.w_covenant")
+        t1 = w.step("Leverage term", f"clip(100 × {fmt(leverage, 4)} ÷ {fmt(lev_cap)})", cap(100 * leverage / lev_cap))
+        t2 = w.step("Interest cover term", f"clip(100 × (1 − {fmt(v['interest_cover'], 4)} ÷ {fmt(cover_floor)}))", cap(100 * (1 - v["interest_cover"] / cover_floor)),
+                    inputs=var("interest_cover"))
+        t3 = w.step("Covenant headroom term", f"clip(100 × (1 − {fmt(v['covenant_headroom'], 4)} ÷ {fmt(cov_ref)}))", cap(100 * (1 - v["covenant_headroom"] / cov_ref)),
+                    inputs=var("covenant_headroom"))
+        t1, t2, t3 = R("credit.w_leverage", t1), R("credit.w_cover", t2), R("credit.w_covenant", t3)
+        raw = w1 * t1 + w2 * t2 + w3 * t3
+        w.step("Credit risk", f"clip({fmt(w1)} × {fmt(t1)} + {fmt(w2)} × {fmt(t2)} + {fmt(w3)} × {fmt(t3)})", cap(raw))
+        return raw
+
+    def single(label: str, work: str, raw: float, inputs: list[dict] | None = None):
+        def build(w: Workout) -> float:
+            w.step(label, work, cap(raw), inputs=inputs)
+            return raw
+        return build
+
+    def ratio_then(label: str, numerator: float, num_label: str, denominator: float, den_label: str,
+                   result_label: str, result_work, result, inputs: list[dict] | None = None):
+        def build(w: Workout) -> float:
+            value = w.step(label, f"{num_label} ÷ {den_label} = {fmt(numerator)} ÷ {fmt(denominator)}", ratio(numerator, denominator), 4,
+                           inputs=inputs)
+            raw = result(value)
+            w.step(result_label, result_work(fmt(value, 4)), cap(raw))
+            return raw
+        return build
+
+    def weighted(result_label: str, terms: list[tuple[float, str, float]], keys: tuple[str, ...] = ()):
+        """Weighted sum of already-scored terms: (weight, label, value)."""
+        def build(w: Workout) -> float:
+            raw = sum(weight * value for weight, _, value in terms)
+            work = " + ".join(f"{fmt(weight)} × {label} {fmt(value)}" for weight, label, value in terms)
+            w.step(result_label, f"clip({work})", cap(raw), inputs=var(*keys))
+            return raw
+        return build
+
+    category("Credit", f"{fmt(P('credit.w_leverage'))}*clip(100*net_debt/EBITDA/{fmt(P('credit.leverage_cap'))}) + {fmt(P('credit.w_cover'))}*clip(100*(1-interest_cover/{fmt(P('credit.cover_floor'))})) + {fmt(P('credit.w_covenant'))}*clip(100*(1-covenant_headroom/{fmt(P('credit.covenant_ref'))}))",
+             credit)
+    pd_cap = P("default.pd_cap")
+    category("Default", f"PD / {fmt(pd_cap)} * 100", single("Default risk", f"clip({fmt(v['pd'], 4)} ÷ {fmt(pd_cap)} × 100)", cap(v["pd"] / pd_cap * 100), inputs=var("pd")))
+    category("Exposure", "EAD / approved_limit * 100", ratio_then(
+        "EAD / approved limit", ead, "EAD", v["limit"], "approved limit",
+        "Exposure risk", lambda r: f"clip({r} × 100)", lambda r: cap(r * 100), var("ead", "limit")))
+
+    def contagion(w: Workout) -> float:
+        share = w.step("Connected exposure / EAD", f"{fmt(v['connected_exposure'])} ÷ {fmt(ead)}", ratio(v["connected_exposure"], ead), 4,
+                      inputs=var("connected_exposure", "ead"))
+        term = w.step("Connected exposure term", f"clip(100 × {fmt(share, 4)})", cap(share * 100))
+        w1, w2 = P("contagion_cat.w_connected"), P("contagion_cat.w_dependency")
+        term, dependency = R("contagion_cat.w_connected", term), R("contagion_cat.w_dependency", v["dependency_score"])
+        raw = w1 * term + w2 * dependency
+        w.step("Contagion risk", f"clip({fmt(w1)} × {fmt(term)} + {fmt(w2)} × dependency score {fmt(dependency)})", cap(raw), inputs=var("dependency_score"))
+        return raw
+
+    category("Contagion", f"{fmt(P('contagion_cat.w_connected'))}*clip(100*connected_exposure/EAD) + {fmt(P('contagion_cat.w_dependency'))}*dependency_score", contagion)
+    category("Recovery", "(EAD - estimated_recovery) / EAD * 100", ratio_then(
+        "Estimated recovery / EAD", v["estimated_recovery"], "estimated recovery", ead, "EAD",
+        "Recovery risk", lambda r: f"clip(100 × (1 − {r}))", lambda r: cap(100 * (1 - r)), var("estimated_recovery", "ead")))
+    category("Country", "country_risk_index", single("Country risk", f"country risk index = {fmt(v['country_risk_index'])}", v["country_risk_index"], var("country_risk_index")))
+    category("Sector", "sector_stress_index", single("Sector risk", f"sector stress index = {fmt(v['sector_stress_index'])}", v["sector_stress_index"], var("sector_stress_index")))
+    category("Operational", f"{fmt(P('operational.w_incident'))}*incident_rate + {fmt(P('operational.w_critical'))}*critical_dependency", weighted(
+        "Operational risk", [(P("operational.w_incident"), "incident rate", R("operational.w_incident", v["incident_rate"])), (P("operational.w_critical"), "critical dependency", R("operational.w_critical", v["critical_dependency"]))],
+        ("incident_rate", "critical_dependency")))
+
+    def liquidity(w: Workout) -> float:
+        cover = w.step("Cash / short-term debt", f"{fmt(cash)} ÷ {fmt(v['short_term_debt'])}", ratio(cash, v["short_term_debt"]), 4,
+                       inputs=var("cash", "short_term_debt"))
+        t1 = w.step("Cash cover term", f"clip(100 × (1 − {fmt(cover, 4)}))", cap(100 * (1 - cover)))
+        ref, w1, w2 = P("liquidity.current_ratio_ref"), P("liquidity.w_cash"), P("liquidity.w_current")
+        t2 = w.step("Current ratio term", f"clip(100 × (1 − {fmt(v['current_ratio'], 4)} ÷ {fmt(ref)}))", cap(100 * (1 - v["current_ratio"] / ref)),
+                    inputs=var("current_ratio"))
+        t1, t2 = R("liquidity.w_cash", t1), R("liquidity.w_current", t2)
+        raw = w1 * t1 + w2 * t2
+        w.step("Liquidity risk", f"clip({fmt(w1)} × {fmt(t1)} + {fmt(w2)} × {fmt(t2)})", cap(raw))
+        return raw
+
+    category("Liquidity", f"{fmt(P('liquidity.w_cash'))}*clip(100*(1-cash/short_term_debt)) + {fmt(P('liquidity.w_current'))}*clip(100*(1-current_ratio/{fmt(P('liquidity.current_ratio_ref'))}))", liquidity)
+    category("Ownership", f"{fmt(P('ownership.w_share'))}*owner_share + {fmt(P('ownership.w_complexity'))}*ownership_complexity", weighted(
+        "Ownership risk", [(P("ownership.w_share"), "owner share", R("ownership.w_share", v["owner_share"])), (P("ownership.w_complexity"), "ownership complexity", R("ownership.w_complexity", v["ownership_complexity"]))],
+        ("owner_share", "ownership_complexity")))
+
+    def supplier(w: Workout) -> float:
+        months, w1, w2 = P("supplier.replacement_months"), P("supplier.w_share"), P("supplier.w_replacement")
+        term = w.step("Replacement time term", f"clip({fmt(v['replacement_months'])} months ÷ {fmt(months)} × 100)", cap(v["replacement_months"] / months * 100),
+                      inputs=var("replacement_months"))
+        share, term = R("supplier.w_share", v["supplier_share"]), R("supplier.w_replacement", term)
+        raw = w1 * share + w2 * term
+        w.step("Supplier risk", f"clip({fmt(w1)} × supplier share {fmt(share)} + {fmt(w2)} × {fmt(term)})", cap(raw), inputs=var("supplier_share"))
+        return raw
+
+    category("Supplier", f"{fmt(P('supplier.w_share'))}*supplier_share + {fmt(P('supplier.w_replacement'))}*clip(100*replacement_months/{fmt(P('supplier.replacement_months'))})", supplier)
+    category("Customer", f"{fmt(P('customer.w_revenue'))}*customer_revenue_share + {fmt(P('customer.w_overdue'))}*overdue_receivables_share", weighted(
+        "Customer risk", [(P("customer.w_revenue"), "customer revenue share", R("customer.w_revenue", v["customer_revenue_share"])),
+                          (P("customer.w_overdue"), "overdue receivables share", R("customer.w_overdue", v["overdue_receivables_share"]))],
+                          ("customer_revenue_share", "overdue_receivables_share")))
+
+    def funding(w: Workout) -> float:
+        share = w.step("Short-term debt / debt", f"{fmt(v['short_term_debt'])} ÷ {fmt(debt)}", ratio(v["short_term_debt"], debt), 4, inputs=var("short_term_debt", "debt"))
+        t1 = w.step("Short-term debt term", f"clip(100 × {fmt(share, 4)})", cap(share * 100))
+        cover = w.step("Cash / short-term debt", f"{fmt(cash)} ÷ {fmt(v['short_term_debt'])}", ratio(cash, v["short_term_debt"]), 4,
+                       inputs=var("cash", "short_term_debt"))
+        t2 = w.step("Cash cover term", f"clip(100 × (1 − {fmt(cover, 4)}))", cap(100 * (1 - cover)))
+        w1, w2 = P("funding.w_short_term"), P("funding.w_cash")
+        t1, t2 = R("funding.w_short_term", t1), R("funding.w_cash", t2)
+        raw = w1 * t1 + w2 * t2
+        w.step("Funding risk", f"clip({fmt(w1)} × {fmt(t1)} + {fmt(w2)} × {fmt(t2)})", cap(raw))
+        return raw
+
+    category("Funding", f"{fmt(P('funding.w_short_term'))}*clip(100*short_term_debt/debt) + {fmt(P('funding.w_cash'))}*clip(100*(1-cash/short_term_debt))", funding)
+
+    def legal(w: Workout) -> float:
+        share = w.step("Legal claims / revenue", f"{fmt(v['legal_claims'])} ÷ {fmt(revenue)}", ratio(v["legal_claims"], revenue), 4, inputs=var("legal_claims", "revenue"))
+        term = w.step("Claims term", f"clip(100 × {fmt(share, 4)})", cap(share * 100))
+        w1, w2 = P("legal.w_claims"), P("legal.w_cases")
+        term, cases = R("legal.w_claims", term), R("legal.w_cases", v["open_case_index"])
+        raw = w1 * term + w2 * cases
+        w.step("Legal risk", f"clip({fmt(w1)} × {fmt(term)} + {fmt(w2)} × open case index {fmt(cases)})", cap(raw), inputs=var("open_case_index"))
+        return raw
+
+    category("Legal", f"{fmt(P('legal.w_claims'))}*clip(100*claims/revenue) + {fmt(P('legal.w_cases'))}*open_case_index", legal)
+
+    def collateral(w: Workout) -> float:
+        cover = w.step("Eligible collateral / EAD", f"{fmt(v['collateral'])} ÷ {fmt(ead)}", ratio(v["collateral"], ead), 4, inputs=var("collateral", "ead"))
+        term = w.step("Uncovered term", f"clip(100 × (1 − {fmt(cover, 4)}))", cap(100 * (1 - cover)))
+        haircut = w.step("Haircut term", f"100 × {fmt(v['collateral_haircut'], 4)}", v["collateral_haircut"] * 100, inputs=var("collateral_haircut"))
+        w1, w2 = P("collateral.w_uncovered"), P("collateral.w_haircut")
+        term = R("collateral.w_uncovered", term)
+        haircut = R("collateral.w_haircut", haircut)
+        raw = w1 * term + w2 * haircut  # same operation order as the published formula
+        w.step("Collateral risk", f"clip({fmt(w1)} × {fmt(term)} + {fmt(w2)} × {fmt(haircut)})", cap(raw))
+        return raw
+
+    category("Collateral", f"{fmt(P('collateral.w_uncovered'))}*clip(100*(1-eligible_collateral/EAD)) + {fmt(P('collateral.w_haircut'))}*100*haircut", collateral)
+    return formulas
 
 
 def score_categories(values: dict[str, float]) -> dict[str, dict]:
     """All inputs are source facts or explicit synthetic assumptions, never card scores."""
-    ead = values["ead"]
-    revenue = values["revenue"]
-    assets = values["assets"]
-    debt = values["debt"]
-    cash = values["cash"]
-    ebitda = values["ebitda"]
-    collateral = values["collateral"]
-    recovery = values["estimated_recovery"]
-    limit = values["limit"]
-    formulas = {
-        "Credit": ("0.45*clip(100*net_debt/EBITDA/8) + 0.35*clip(100*(1-interest_cover/4)) + 0.20*clip(100*(1-covenant_headroom/0.30))",
-                   .45 * cap(100 * ratio(max(0, debt - cash), ebitda) / 8) + .35 * cap(100 * (1 - values["interest_cover"] / 4)) + .20 * cap(100 * (1 - values["covenant_headroom"] / .30))),
-        "Default": ("PD / 0.20 * 100", cap(values["pd"] / .20 * 100)),
-        "Exposure": ("EAD / approved_limit * 100", cap(ratio(ead, limit) * 100)),
-        "Contagion": ("0.60*clip(100*connected_exposure/EAD) + 0.40*dependency_score", .60 * cap(ratio(values["connected_exposure"], ead) * 100) + .40 * values["dependency_score"]),
-        "Recovery": ("(EAD - estimated_recovery) / EAD * 100", cap(100 * (1 - ratio(recovery, ead)))),
-        "Country": ("country_risk_index", values["country_risk_index"]),
-        "Sector": ("sector_stress_index", values["sector_stress_index"]),
-        "Operational": ("0.60*incident_rate + 0.40*critical_dependency", .60 * values["incident_rate"] + .40 * values["critical_dependency"]),
-        "Liquidity": ("0.60*clip(100*(1-cash/short_term_debt)) + 0.40*clip(100*(1-current_ratio/2))", .60 * cap(100 * (1 - ratio(cash, values["short_term_debt"]))) + .40 * cap(100 * (1 - values["current_ratio"] / 2))),
-        "Ownership": ("0.70*owner_share + 0.30*ownership_complexity", .70 * values["owner_share"] + .30 * values["ownership_complexity"]),
-        "Supplier": ("0.65*supplier_share + 0.35*clip(100*replacement_months/12)", .65 * values["supplier_share"] + .35 * cap(values["replacement_months"] / 12 * 100)),
-        "Customer": ("0.65*customer_revenue_share + 0.35*overdue_receivables_share", .65 * values["customer_revenue_share"] + .35 * values["overdue_receivables_share"]),
-        "Funding": ("0.70*clip(100*short_term_debt/debt) + 0.30*clip(100*(1-cash/short_term_debt))", .70 * cap(ratio(values["short_term_debt"], debt) * 100) + .30 * cap(100 * (1 - ratio(cash, values["short_term_debt"])))),
-        "Legal": ("0.70*clip(100*claims/revenue) + 0.30*open_case_index", .70 * cap(ratio(values["legal_claims"], revenue) * 100) + .30 * values["open_case_index"]),
-        "Collateral": ("0.70*clip(100*(1-eligible_collateral/EAD)) + 0.30*100*haircut", .70 * cap(100 * (1 - ratio(collateral, ead))) + .30 * values["collateral_haircut"] * 100),
-    }
-    return {category: {"score": cap(raw), "level": level(cap(raw)), "formula": formula,
+    with use_context(build_context(values)):
+        scored = _workout_formulas(values)
+    return {category: {"score": cap(raw), "level": level(cap(raw)), "formula": formula, "workout": workout.steps,
                        "model_version": MODEL_VERSION, "provenance": "DEMO"}
-            for category, (formula, raw) in formulas.items()}
+            for category, (formula, workout, raw) in scored.items()}
 
 
 def estimate_recovery(ead: float, collateral_market_value: float, haircut: float, lgd: float) -> dict:
@@ -85,9 +292,8 @@ def calculate_all_scores(metrics: dict[str, float], relationship=None, connected
     prepared = {**metrics, "collateral": recovery["eligible_collateral"],
                 "estimated_recovery": recovery["estimated_recovery"]}
     categories = score_categories(prepared)
-    standalone = round(sum(categories[key]["score"] for key in ("Credit", "Default", "Liquidity")) / 3, 2)
-    concentration = round(sum(categories[key]["score"] for key in ("Exposure", "Supplier", "Customer")) / 3, 2)
-    event = round(sum(categories[key]["score"] for key in ("Operational", "Legal")) / 2, 2)
+    standalone, concentration, event = (round(sum(categories[key]["score"] for key in keys) / len(keys), 2)
+                                        for keys in COMPONENT_CATEGORIES.values())
     connected_stress = {}
     if relationship is not None:
         connected_stress[relationship.target_entity_id] = (
@@ -95,13 +301,15 @@ def calculate_all_scores(metrics: dict[str, float], relationship=None, connected
     inputs = ScoreInputs(provenance="DEMO", standalone=standalone, concentration=concentration,
                          event=event, connected_stress=connected_stress,
                          no_connections_verified=relationship is None, applicable_limit=prepared["limit"])
-    if relationship is None:
-        overall = final_risk(standalone, 0, concentration, event)
-        network = 0.0
-    else:
-        calculated = calculate_counterparty(inputs, [relationship], {relationship.target_entity_id: connected_ead})
-        overall = calculated["final_risk"]
-        network = calculated["network_risk_score"]
+    with use_context(build_context(prepared, categories, standalone=standalone, concentration=concentration, event=event)):
+        if relationship is None:
+            add_context(network=0.0)
+            overall = final_risk(standalone, 0, concentration, event)
+            network = 0.0
+        else:
+            calculated = calculate_counterparty(inputs, [relationship], {relationship.target_entity_id: connected_ead})
+            overall = calculated["final_risk"]
+            network = calculated["network_risk_score"]
     return {"metrics": prepared, "category_scores": categories, "risk_inputs": inputs,
             "overall_risk": overall, "network_risk_score": network,
             "recovery": recovery, "net_exposure": round(max(0, ead - recovery["eligible_collateral"]), 2)}
@@ -113,9 +321,74 @@ def make_risk_cards(category_scores: dict[str, dict], as_of: str) -> list[dict]:
                        "provenance": "DEMO", "asOf": as_of},
              "materiality": round(result["score"] / 100, 2),
              "reasons": [result["formula"]],
+             "workout": result.get("workout", []),
              "potentialImpact": result["level"], "sourceIds": [],
              "summary": ""}
             for category, result in category_scores.items()]
+
+
+def attach_workouts(record: dict) -> dict:
+    """Add workouts to stored risk cards, recomputed from the stored metrics.
+
+    Records saved before workouts existed only hold the formula text. A workout is
+    attached only when recomputing reproduces the stored score exactly.
+    """
+    try:
+        fresh = score_categories(record["metrics"])
+    except (KeyError, TypeError):
+        return record
+    for card in record.get("risks") or []:
+        result = fresh.get(card.get("category"))
+        if result and result["score"] == (card.get("score") or {}).get("score"):
+            card["workout"] = result["workout"]
+    return record
+
+
+def overall_workout(summary: dict, category_scores: dict, names: dict[str, str],
+                    metrics: dict | None = None) -> list[dict[str, str]]:
+    """Workout for the final risk score returned by calculate_counterparty."""
+    if metrics:
+        try:  # stored sections may predate workouts; recompute from metrics when scores still match
+            fresh = score_categories(metrics)
+            category_scores = {name: (fresh[name] if name in fresh and fresh[name]["score"] == (row or {}).get("score") else row)
+                               for name, row in category_scores.items()}
+        except (KeyError, TypeError):
+            pass
+    final = summary["final_risk"]
+    inputs, weights = final["inputs"], final["weights"]
+    w = Workout()
+
+    def component(key: str, label: str) -> None:
+        keys = COMPONENT_CATEGORIES[key]
+        scores = [(category_scores.get(name) or {}).get("score") for name in keys]
+        if None not in scores and round(sum(scores) / len(keys), 2) == inputs[key]:
+            w.step(label, "(" + " + ".join(f"{name} {fmt(score)}" for name, score in zip(keys, scores)) + f") ÷ {len(keys)}", inputs[key])
+            # Drill-down: each category's own formula and workout, expandable in the card.
+            w.steps[-1]["children"] = [
+                {"label": f"{name} risk", "work": category_scores[name]["formula"], "result": fmt(score),
+                 "children": category_scores[name].get("workout") or []}
+                for name, score in zip(keys, scores)]
+        else:
+            w.step(label, "supplied input", inputs[key])
+
+    component("standalone", "Standalone risk")
+    contributions = summary.get("contributions") or []
+    for row in contributions:
+        w.step(f"Contribution from {names.get(row['entity_id'], row['entity_id'])}",
+               f"relationship score {fmt(row['relationship_score'])} × stress {fmt(row['stress_score'])} ÷ 100"
+               f" × direction {fmt(row['direction_factor'])} × confidence {fmt(row['confidence_score'])} ÷ 100"
+               f" × exposure factor {fmt(row['exposure_factor'])}", row["contribution"], 4)
+    if contributions:
+        product = " × ".join(f"(1 − {fmt(row['contribution'], 4)} ÷ 100)" for row in contributions)
+        w.step("Network risk", f"100 × (1 − {product})", inputs["network"], 4)
+    else:
+        w.step("Network risk", "no scored relationships", inputs["network"], 4)
+    component("concentration", "Concentration risk")
+    component("event", "Event risk")
+    keys = ("standalone", "network", "concentration", "event")
+    w.step("Overall risk", " + ".join(f"{fmt(weights[key])} × {fmt(inputs[key], 4 if key == 'network' else 2)}" for key in keys),
+           final["score"])
+    return w.steps
 
 
 def make_risk_drivers(category_scores: dict[str, dict]) -> list[dict]:

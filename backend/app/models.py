@@ -59,6 +59,7 @@ class Evidence(BaseModel):
     description: str
     confidence: float = Field(ge=0, le=100)
     classification: str = "INTERNAL"
+    key_attributes: dict[str, str] = Field(default_factory=dict)
 
 
 class Relationship(BaseModel):

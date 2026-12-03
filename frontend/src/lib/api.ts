@@ -9,6 +9,7 @@ export interface BackendRiskSummary {
   };
   provenance: "DEMO" | "OBSERVED" | "CALCULATED" | "MODEL_OUTPUT" | "ANALYST_JUDGMENT";
   synthetic_data: boolean;
+  workout?: WorkoutStep[];
 }
 
 const apiBase = import.meta.env["VITE_API_BASE_URL"] ?? "http://127.0.0.1:8000";
@@ -32,7 +33,7 @@ export async function askRiskCopilot(question: string, entityId: string): Promis
   return response.json() as Promise<RiskCopilotReply>;
 }
 
-import type { Asset, Company, ContagionPath, EarlyWarningIndicator, ExposureBreakdownItem, Guarantee, Money, Relationship, RelationshipGraphData, Risk, RiskDriver } from "@/types/risk";
+import type { Asset, Company, ContagionPath, EarlyWarningIndicator, ExposureBreakdownItem, Guarantee, Money, Relationship, RelationshipGraphData, Risk, RiskDriver, WorkoutStep } from "@/types/risk";
 import type { CounterpartyDossier } from "@/types/risk";
 
 export type ReportSection = "exposure" | "contagion" | "risk-overview" | "evidence-sources";
@@ -87,6 +88,26 @@ export async function fetchManufacturedCounterparties(): Promise<ManufacturedCou
   return response.json() as Promise<ManufacturedCounterparty[]>;
 }
 
+export interface CounterpartySenzingDetails {
+  senzing_entity_id: string;
+  record: {
+    DATA_SOURCE: string;
+    RECORD_ID: string;
+    SYNTHETIC_DATA?: boolean;
+    FEATURES: Record<string, string | number | boolean>[];
+  };
+}
+
+export async function fetchCounterpartySenzing(id: string, signal: AbortSignal): Promise<CounterpartySenzingDetails | null> {
+  const response = await fetch(`${apiBase}/api/counterparties/${encodeURIComponent(id)}/senzing`, { signal });
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: string } | null;
+    throw new Error(body?.detail ?? "Unable to load Senzing details.");
+  }
+  return response.json() as Promise<CounterpartySenzingDetails>;
+}
+
 export async function deleteCounterparty(counterpartyId: string): Promise<void> {
   const response = await fetch(`${apiBase}/api/counterparties/${encodeURIComponent(counterpartyId)}`, { method: "DELETE" });
   if (!response.ok) {
@@ -130,3 +151,121 @@ export async function fetchRiskSummary(counterpartyId: string, signal?: AbortSig
   if (!response.ok) throw new Error(`Risk API returned ${response.status}`);
   return response.json() as Promise<BackendRiskSummary>;
 }
+
+export interface FormulaParameter {
+  key: string;
+  label: string;
+  value: number;
+  default: number;
+  min: number;
+  max: number;
+  group: string | null;
+  groupTitle: string | null;
+  edited: boolean;
+  slot?: boolean;
+  source?: string;
+  category?: string;
+  readOnly?: boolean;
+  usedIn?: string[];
+}
+
+export interface FormulaText {
+  key: string;
+  label: string;
+  value: string;
+  default: string;
+  edited: boolean;
+}
+
+export interface FormulaSource {
+  id: string;
+  label: string;
+  group: string;
+  scale: string;
+}
+
+export interface FormulaEntry {
+  id: string;
+  name: string;
+  expression: string;
+  details: string | null;
+  texts: FormulaText[];
+  parameters: FormulaParameter[];
+}
+
+export interface FormulaName {
+  name: string;
+  id: string;
+  label: string;
+  group: string;
+}
+
+export interface CustomFormula {
+  id: string;
+  key: string;
+  name: string;
+  value: string;
+  default: string;
+  description: string;
+  /** Inputs of this formula, usable by name in its expression. */
+  names: FormulaName[];
+}
+
+export interface FormulaNode {
+  name: string;
+  expression: string | null;
+  /** Id of this node's value in a counterparty's variables, when it has one. */
+  source: string | null;
+  /** Term as written in the expression → key of the node behind it. */
+  links: Record<string, string>;
+}
+
+export interface FormulaCatalog {
+  version: string;
+  names: FormulaName[];
+  custom: CustomFormula[];
+  edited: boolean;
+  sources: FormulaSource[];
+  total: number;
+  sections: { title: string; formulas: FormulaEntry[] }[];
+  variables: { static: FormulaParameter[]; inputs: { id: string; label: string; usedIn: string[] }[] };
+  /** Formulas and variables a formula term opens into, keyed by formula name or `var:<variable>`. */
+  hierarchy: Record<string, FormulaNode>;
+  recalculated?: number;
+}
+
+/** Values of one counterparty's variables and formula results, keyed by formula source id. */
+export async function fetchCounterpartyVariables(counterpartyId: string, signal?: AbortSignal): Promise<Record<string, number>> {
+  const response = await fetch(`${apiBase}/api/counterparties/${encodeURIComponent(counterpartyId)}/variables`, signal ? { signal } : {});
+  if (!response.ok) throw new Error(`Variables API returned ${response.status}`);
+  return response.json() as Promise<Record<string, number>>;
+}
+
+async function formulaRequest(path: string, init?: RequestInit): Promise<FormulaCatalog> {
+  const response = await fetch(`${apiBase}/api/formulas${path}`, init);
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: string } | null;
+    throw new Error(body?.detail ?? `Formula API returned ${response.status}`);
+  }
+  return response.json() as Promise<FormulaCatalog>;
+}
+
+export const fetchFormulas = () => formulaRequest("");
+export interface FormulaVersion {
+  id: number;
+  name: string;
+  saved_at: string;
+  values: Record<string, number | string>;
+  labels: Record<string, string>;
+}
+
+export const saveFormulas = (values: Record<string, number | string>, formula?: { id: string; name: string }) => formulaRequest("", {
+  method: "PUT", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ values, formula_id: formula?.id, formula_name: formula?.name }),
+});
+export async function fetchFormulaHistory(formulaId: string): Promise<FormulaVersion[]> {
+  const response = await fetch(`${apiBase}/api/formulas/history?formula_id=${encodeURIComponent(formulaId)}`);
+  if (!response.ok) throw new Error(`Formula history returned ${response.status}`);
+  return ((await response.json()) as { entries: FormulaVersion[] }).entries;
+}
+export const resetFormulas = () => formulaRequest("/reset", { method: "POST" });

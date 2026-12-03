@@ -9,6 +9,7 @@ from app.main import app, services, Services, load_manufactured_record
 from app.graph.repository import MemoryGraphRepository
 from app.metadata.store import MetadataStore
 from app.manufacture_data.manufacturing import generate_counterparties
+from app.entity_resolution.providers import SenzingEntityResolutionProvider
 
 
 class CounterpartyDeleteTests(unittest.TestCase):
@@ -24,9 +25,11 @@ class CounterpartyDeleteTests(unittest.TestCase):
         for record in records:
             load_manufactured_record(graph, exposures, inputs, record)
         neo4j = MagicMock()
-        state = Services(graph, neo4j, MagicMock(), metadata, exposures, inputs)
+        resolver = MagicMock(spec=SenzingEntityResolutionProvider)
+        state = Services(graph, neo4j, resolver, metadata, exposures, inputs)
         entity_id = records[0]["company"]["id"]
         other_id = records[1]["company"]["id"]
+        expected_removed = {key for key in graph.entities if key == entity_id or key.startswith(f"LINK-{entity_id}")}
         app.dependency_overrides[services] = lambda: state
         try:
             client = TestClient(app)
@@ -39,6 +42,9 @@ class CounterpartyDeleteTests(unittest.TestCase):
             self.assertTrue(all(entity_id not in (edge.source_entity_id, edge.target_entity_id)
                                 for edge in graph.relationships.values()))
             neo4j.delete_counterparty.assert_called_once_with(entity_id)
+            self.assertEqual({call.args[0] for call in resolver.delete_manufactured_organization.call_args_list},
+                             expected_removed)
+            self.assertFalse(expected_removed.intersection(graph.entities))
             self.assertEqual(client.delete(f"/api/counterparties/{entity_id}").status_code, 404)
         finally:
             app.dependency_overrides.pop(services, None)

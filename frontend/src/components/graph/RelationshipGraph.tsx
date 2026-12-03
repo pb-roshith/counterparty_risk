@@ -47,7 +47,10 @@ const entityIcon: Record<EntityType, typeof Building2> = {
   FUND: Banknote,
 };
 
-const OWNERSHIP_TYPES = ["OWNS", "ULTIMATE BENEFICIAL OWNER OF", "INVESTS IN"];
+const OWNERSHIP_TYPES = [
+  "OWNS", "ULTIMATE BENEFICIAL OWNER OF", "INVESTS IN",
+  "Parent / Subsidiary", "Ultimate Beneficial Owner", "Common Shareholder", "Joint Venture / Affiliate",
+];
 
 export interface GraphFilters {
   levels: RelationshipLevel[] | "ALL";

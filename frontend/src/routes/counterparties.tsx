@@ -1,24 +1,28 @@
 import { useNavigate } from "react-router";
 import { useMemo, useState } from "react";
-import { ArrowRight, Search } from "lucide-react";
+import { ArrowRight, Search, Trash2 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { formatMoney, levelRank, riskStyle } from "@/lib/risk";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DemoBadge, PageHeader, RiskBadge, Section } from "@/components/common/primitives";
 import { SegmentedControl } from "@/components/common/FilterBar";
 import { useAppState } from "@/state/app-state";
-import type { RiskLevel } from "@/types/risk";
+import type { Company, RiskLevel } from "@/types/risk";
 
 
 type LevelFilter = "ALL" | RiskLevel;
 
 export function CounterpartiesPage() {
-  const { counterparties, counterpartyId, setCounterpartyId, dossierFor } = useAppState();
+  const { counterparties, counterpartyId, setCounterpartyId, dossierFor, deleteCounterparty } = useAppState();
   const navigate = useNavigate();
   const [query, setQuery] = useState("");
   const [level, setLevel] = useState<LevelFilter>("ALL");
+  const [pendingDelete, setPendingDelete] = useState<Company | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -39,6 +43,20 @@ export function CounterpartiesPage() {
   const select = (id: string) => {
     setCounterpartyId(id);
     void navigate(`/counterparty/${id}`);
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await deleteCounterparty(pendingDelete.id);
+      setPendingDelete(null);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : "Unable to delete counterparty.");
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -85,7 +103,7 @@ export function CounterpartiesPage() {
                 <th className="label-caps px-4 py-2 text-right">Total exposure</th>
                 <th className="label-caps px-4 py-2 text-right">Score</th>
                 <th className="label-caps px-4 py-2">Risk</th>
-                <th className="px-4 py-2" />
+                <th className="px-4 py-2"><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
@@ -118,9 +136,20 @@ export function CounterpartiesPage() {
                     <RiskBadge level={company.riskLevel} size="sm" showDot={false} />
                   </td>
                   <td className="px-4 py-3 text-right">
-                    <Button variant="ghost" size="icon" className="size-7" aria-label="Open counterparty">
-                      <ArrowRight className="size-3.5" />
-                    </Button>
+                    <div className="flex justify-end gap-1">
+                      <Button variant="ghost" size="icon" className="size-7 text-destructive" type="button"
+                        aria-label={`Delete ${company.name}`} title={`Delete ${company.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setDeleteError(null);
+                          setPendingDelete(company);
+                        }}>
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                      <Button variant="ghost" size="icon" className="size-7" aria-label="Open counterparty">
+                        <ArrowRight className="size-3.5" />
+                      </Button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -128,6 +157,23 @@ export function CounterpartiesPage() {
           </table>
         </div>
       </Section>
+      <Dialog open={pendingDelete !== null} onOpenChange={(open) => { if (!open && !deleting) setPendingDelete(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete counterparty?</DialogTitle>
+            <DialogDescription>
+              This permanently deletes {pendingDelete?.name} and its relationship records.
+            </DialogDescription>
+          </DialogHeader>
+          {deleteError && <p role="alert" className="text-sm text-destructive">{deleteError}</p>}
+          <DialogFooter>
+            <Button variant="outline" disabled={deleting} onClick={() => setPendingDelete(null)}>Cancel</Button>
+            <Button variant="destructive" disabled={deleting} onClick={() => void confirmDelete()}>
+              {deleting ? "Deleting..." : "Delete counterparty"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

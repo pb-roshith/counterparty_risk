@@ -164,6 +164,7 @@ class ApiTests(unittest.TestCase):
         os.environ["MISTRAL_API_KEY"] = ""
         os.environ["DATABASE_URL"] = "sqlite:///" + cls.temp.name.replace("\\", "/") + "/test.db"
         os.environ["API_WRITE_KEY"] = "test-key"
+        os.environ["FORMULA_OVERRIDES_PATH"] = cls.temp.name.replace("\\", "/") + "/formula_overrides.json"
         from app.main import app
         cls.client = TestClient(app)
         cls.client.__enter__()
@@ -175,6 +176,7 @@ class ApiTests(unittest.TestCase):
         cls.temp.cleanup()
         os.environ.pop("DATABASE_URL", None)
         os.environ.pop("API_WRITE_KEY", None)
+        os.environ.pop("FORMULA_OVERRIDES_PATH", None)
         if cls.neo4j_uri is None:
             os.environ.pop("NEO4J_URI", None)
         else:
@@ -189,6 +191,65 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/manufactured-counterparties").json(), [])
         self.assertNotEqual(self.client.get("/api/counterparties/E-ABC/risk").status_code, 200)
         self.assertEqual(self.client.post("/api/graph/entities", json={}).status_code, 403)
+
+    def test_edited_formulas_reach_stored_scores_and_reset(self):
+        from app.main import load_manufactured_record
+        batch_id, records = generate_counterparties(1)
+        services = self.client.app.state.services
+        before = (dict(services.graph.entities), dict(services.graph.relationships), list(services.exposures))
+
+        def restore():
+            self.client.delete(f"/api/counterparties/{records[0]['entity']['canonical_entity_id']}")
+            services.graph.entities, services.graph.relationships = before[0], before[1]
+            services.exposures[:] = before[2]
+        self.addCleanup(restore)
+        services.metadata.save_manufactured_batch(batch_id, records)
+        load_manufactured_record(services.graph, services.exposures, services.risk_inputs, records[0])
+        catalog = self.client.get("/api/formulas").json()
+        self.assertFalse(catalog["edited"])
+        self.assertIn("Early warning", [section["title"] for section in catalog["sections"]])
+        static = {item["key"]: item for item in catalog["variables"]["static"]}
+        self.assertEqual(static["credit.leverage_cap"]["usedIn"], ["Credit"])
+        self.assertNotIn("credit.w_leverage", static)
+        for name, node in catalog["hierarchy"].items():
+            for term, target in node["links"].items():
+                self.assertIn(target, catalog["hierarchy"], f"{name}: {term}")
+                self.assertIn(term.lower(), node["expression"].lower(), name)
+        self.assertNotIn("gen.pd.low", static)
+        self.assertIn("band.final.high", static)
+        dynamic = self.client.get(f"/api/counterparties/{records[0]['entity']['canonical_entity_id']}/variables").json()
+        self.assertEqual(dynamic["var:ead"], records[0]["metrics"]["ead"])
+        self.assertIn("comp:final", dynamic)
+        self.assertIn("cat:Credit", dynamic)
+        bad = self.client.put("/api/formulas", json={"values": {"final.standalone": .9}})
+        self.assertEqual(bad.status_code, 422)
+        self.assertIn("add up to 1", bad.json()["detail"])
+        edited = self.client.put("/api/formulas", json={"values": {
+            "final.standalone": .55, "final.network": .25, "indicator.leverage": 0.5, "credit.w_leverage": .25, "credit.w_cover": .55}})
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["recalculated"], 1)
+        record = self.client.get("/api/manufactured-counterparties").json()[0]
+        leverage = next(item for item in record["early_warning_indicators"] if item["indicator"] == "Net debt / EBITDA")
+        self.assertTrue(leverage["threshold"].startswith("≥ 0.5"))
+        self.assertTrue(record["category_scores"]["Credit"]["formula"].startswith("0.25*"))
+        risk = self.client.get(f"/api/counterparties/{record['company']['id']}/risk").json()
+        self.assertEqual(risk["final_risk"]["weights"]["standalone"], .55)
+        self.assertEqual(risk["final_risk"]["score"], record["risk"]["score"])
+        more = self.client.put("/api/formulas", json={"values": {
+            "text.var.ead": "Bank exposure", "band.level.moderate": 30, "band.final.moderate": 25}})
+        self.assertEqual(more.status_code, 200, more.text)
+        self.assertEqual(self.client.get("/api/methodology").json()["final_bands"][1][0], 25)
+        self.assertEqual(self.client.put("/api/formulas", json={"values": {"text.rating.L1-01.0": "nope"}}).status_code, 422)
+        self.assertEqual(self.client.put("/api/formulas", json={"values": {"band.final.moderate": 90}}).status_code, 422)
+        swapped = self.client.put("/api/formulas", json={"values": {"src.final.standalone": "cat:Legal"}})
+        self.assertEqual(swapped.status_code, 200, swapped.text)
+        record = self.client.get("/api/manufactured-counterparties").json()[0]
+        risk = self.client.get(f"/api/counterparties/{record['company']['id']}/risk").json()
+        self.assertEqual(risk["final_risk"]["inputs"]["standalone"], record["category_scores"]["Legal"]["score"])
+        self.assertEqual(self.client.put("/api/formulas", json={"values": {"src.final.event": "var:missing"}}).status_code, 422)
+        self.assertEqual(self.client.post("/api/formulas/reset").json()["edited"], False)
+        restored = self.client.get("/api/manufactured-counterparties").json()[0]
+        self.assertEqual(restored["category_scores"]["Credit"]["score"], records[0]["category_scores"]["Credit"]["score"])
 
     def test_risk_copilot_retrieves_record_and_graph(self):
         from app.main import load_manufactured_record
@@ -208,16 +269,74 @@ class ApiTests(unittest.TestCase):
     def test_generate_with_neo4j_audits_request_count(self):
         from fastapi import Request
         from app.main import ManufactureRequest, Services, manufacture_counterparties
+        from app.entity_resolution.providers import SenzingEntityResolutionProvider
         metadata = MagicMock()
         metadata.engine.dialect.name = "postgresql"
         neo4j = MagicMock()
-        services = Services(MemoryGraphRepository(), neo4j, MagicMock(), metadata, [], {})
+        engine = MagicMock()
+        engine.get_entity_by_record_id.return_value = '{"RESOLVED_ENTITY": {"ENTITY_ID": 123}}'
+        services = Services(MemoryGraphRepository(), neo4j, SenzingEntityResolutionProvider(engine), metadata, [], {})
         request = Request({"type": "http", "client": ("testclient", 1234)})
         result = manufacture_counterparties(ManufactureRequest(count=1), request, services)
         self.assertEqual(result["created_count"], 1)
         metadata.audit.assert_called_once_with("local-user", "manufacture_counterparties",
                                                result["batch_id"], {"count": 1})
         self.assertGreater(neo4j.upsert_relationship.call_count, 15)
+        import json
+        record = metadata.save_manufactured_batch.call_args.args[1][0]
+        payloads = {call.args[1]: json.loads(call.args[2]) for call in engine.add_record.call_args_list}
+        node_ids = {node["id"] for node in record["graph_data"]["nodes"]}
+        self.assertEqual(set(payloads), node_ids | {record["related_entity"]["canonical_entity_id"]})
+        self.assertEqual(engine.add_record.call_count, len(payloads))
+        expected_edges = {
+            (edge["source_entity_id"], edge["target_entity_id"], edge["relationship_code"])
+            for edge in [record["relationship"], *record["graph_relationships"]]
+        }
+        self.assertEqual({
+            (source, feature["REL_POINTER_KEY"], feature["REL_POINTER_ROLE"])
+            for source, payload in payloads.items()
+            for feature in payload["FEATURES"] if "REL_POINTER_KEY" in feature
+        }, expected_edges)
+        for node in record["graph_data"]["nodes"]:
+            features = payloads[node["id"]]["FEATURES"]
+            self.assertEqual([feature["REL_ANCHOR_KEY"] for feature in features if "REL_ANCHOR_KEY" in feature],
+                             [node["id"]])
+            expected_type = "PERSON" if node["entityType"] == "PERSON" else "ORGANIZATION"
+            self.assertEqual(features[0]["RECORD_TYPE"], expected_type)
+            self.assertEqual(services.graph.entities[node["id"]].senzing_entity_id, "123")
+
+    def test_backfills_existing_manufactured_graph_entities_once(self):
+        from app.main import backfill_senzing_graph_entities, load_manufactured_record
+        from senzing import SzNotFoundError
+
+        _, records = generate_counterparties(1)
+        record = records[0]
+        graph = MemoryGraphRepository()
+        neo4j = MagicMock()
+        resolver = MagicMock()
+        stored = {}
+
+        def read_record(entity_id):
+            if entity_id not in stored:
+                raise SzNotFoundError("No record")
+            return stored[entity_id]
+
+        def save_record(payload):
+            stored[payload["RECORD_ID"]] = payload
+            return "456"
+
+        resolver.manufactured_organization_record.side_effect = read_record
+        resolver.save_manufactured_organization.side_effect = save_record
+        load_manufactured_record(graph, [], {}, record)
+        root_id = record["company"]["id"]
+        expected_ids = set(graph.entities)
+        companies = {root_id: record["company"]}
+        backfill_senzing_graph_entities(graph, neo4j, resolver, companies)
+        backfill_senzing_graph_entities(graph, neo4j, resolver, companies)
+        self.assertEqual({call.args[0]["RECORD_ID"] for call in resolver.save_manufactured_organization.call_args_list},
+                         expected_ids)
+        self.assertEqual(neo4j.upsert_entity.call_count, len(expected_ids))
+        self.assertTrue(all(graph.entities[entity_id].senzing_entity_id == "456" for entity_id in expected_ids))
 
     def test_manufactured_records_are_complete_and_persisted(self):
         batch_id, records = generate_counterparties(3)
@@ -244,22 +363,50 @@ class ApiTests(unittest.TestCase):
             direct = [row for row in record["relationships"] if row["level"] == "LEVEL_1"]
             self.assertGreaterEqual(len(direct), 15)
             self.assertLessEqual(len(direct), 20)
-            self.assertTrue({"OWNS", "FUNDS", "SUPPLIES", "CUSTOMER_OF", "SECURED_BY"}.issubset(
-                {row["type"] for row in direct}))
-            self.assertNotIn("AFFILIATED_WITH", {row["type"] for row in record["relationships"]})
+            catalog = {f'TX-{item["ID"]}': item for item in taxonomy()["relationships"]
+                       if item.get("Level") in {"Level 1", "Level 2"}}
+            self.assertEqual({row["taxonomyId"] for row in record["relationships"]}, set(catalog))
             self.assertEqual(len(record["graph_data"]["edges"]), len(record["relationships"]))
+            graph_edges = {edge["relationship_id"]: edge for edge in record["graph_relationships"]}
+            evidence_by_id = {item["evidence_id"]: item for item in record["evidence_records"]}
+            labels = {node["id"]: node["label"] for node in record["graph_data"]["nodes"]}
+            self.assertEqual(len(labels), len(set(labels.values())))
+            display_edges = {edge["relationshipId"]: edge for edge in record["graph_data"]["edges"]}
+            for row in record["relationships"]:
+                item = catalog[row["taxonomyId"]]
+                edge = graph_edges[row["relationshipId"]]
+                self.assertEqual(row["level"], item["Level"].upper().replace(" ", "_"))
+                self.assertEqual(row["level"], edge["level_type"])
+                self.assertEqual(row["category"], item["Relationship Category"])
+                self.assertEqual(row["type"], item["Relationship Type"])
+                self.assertEqual(row["type"], edge["relationship_type"])
+                self.assertEqual(row["type"], display_edges[row["relationshipId"]]["type"])
+                self.assertEqual(list(row["keyAttributes"]), item["Evidence / Key Attributes"].split("; "))
+                self.assertTrue(all(row["keyAttributes"].values()))
+                self.assertEqual(row["keyAttributes"], evidence_by_id[row["sourceIds"][0]]["key_attributes"])
+                if item["ID"] == "L1-02":
+                    self.assertEqual(labels[row["entityA"]], record["company"]["identity"]["uboName"])
+                if item["ID"] == "L1-06":
+                    self.assertEqual(row["keyAttributes"]["guarantee amount"], f'INR {row["exposure"]["amount"]:,.2f} Cr')
             for row in direct:
-                direct_node = row["entityB"] if row["entityA"] == record["company"]["id"] else row["entityA"]
-                second = [child for child in record["relationships"]
-                          if child["level"] == "LEVEL_2" and direct_node in (child["entityA"], child["entityB"])]
-                self.assertGreaterEqual(len(second), 5)
-                self.assertLessEqual(len(second), 7)
+                self.assertEqual(row["entityB"], record["company"]["id"])
+                children = [child for child in record["relationships"]
+                            if child["level"] == "LEVEL_2" and row["entityA"] in (child["entityA"], child["entityB"])]
+                if row["taxonomyId"] in {"TX-L1-02", "TX-L1-04"}:
+                    self.assertEqual(len(children), 0)
+                else:
+                    self.assertIn(len(children), range(5, 8))
             self.assertGreater(record["network_risk_score"], 0)
             for category in ("Contagion", "Operational", "Ownership", "Legal"):
                 self.assertGreaterEqual(record["category_scores"][category]["score"], 0)
             self.assertEqual(record["net_exposure"]["amount"], round(max(0, record["exposure"]["ead"] - record["collateral"]["amount"]), 2))
             self.assertEqual(record["estimated_recovery"]["amount"], record["recovery"]["estimated_recovery"])
             self.assertEqual(score_categories(record["metrics"]), record["category_scores"])
+            for card in record["risks"]:
+                # The workout's last line is the card's score, so the shown arithmetic cannot drift from it.
+                self.assertEqual(float(card["workout"][-1]["result"]), card["score"]["score"])
+            for indicator in record["early_warning_indicators"]:
+                self.assertEqual(indicator["workout"][-1]["result"], indicator["status"])
             self.assertTrue(record["company"]["identity"]["legalName"])
             self.assertGreater(record["company"]["businessProfile"]["revenue"]["amount"], 0)
             products = [item for item in record["exposure_breakdown"] if item["dimension"] == "PRODUCT"]

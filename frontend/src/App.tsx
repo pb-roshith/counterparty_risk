@@ -8,11 +8,11 @@ const CounterpartiesPage = lazy(() => import("@/routes/counterparties").then((m)
 const CompanyOverviewPage = lazy(() => import("@/routes/counterparty.$id").then((m) => ({ default: m.CompanyOverviewPage })));
 const RiskOverviewPage = lazy(() => import("@/routes/risk").then((m) => ({ default: m.RiskOverviewPage })));
 const RelationshipsPage = lazy(() => import("@/routes/relationships").then((m) => ({ default: m.RelationshipsPage })));
-const RiskCopilotPage = lazy(() => import("@/routes/risk-copilot").then((m) => ({ default: m.RiskCopilotPage })));
 const ExposurePage = lazy(() => import("@/routes/exposure").then((m) => ({ default: m.ExposurePage })));
 const AssetsPage = lazy(() => import("@/routes/assets").then((m) => ({ default: m.AssetsPage })));
 const ContagionPage = lazy(() => import("@/routes/contagion").then((m) => ({ default: m.ContagionPage })));
 const EarlyWarningPage = lazy(() => import("@/routes/early-warning").then((m) => ({ default: m.EarlyWarningPage })));
+const FormulasPage = lazy(() => import("@/routes/formulas").then((m) => ({ default: m.FormulasPage })));
 const ManufactureDataPage = lazy(() => import("@/routes/manufacture-data").then((m) => ({ default: m.ManufactureDataPage })));
 
 const titles: Record<string, string> = {
@@ -20,11 +20,11 @@ const titles: Record<string, string> = {
   "/counterparties": "Counterparty Portfolio",
   "/risk": "Risk Overview",
   "/relationships": "Relationship Graph",
-  "/risk-copilot": "Risk Copilot",
   "/exposure": "Exposure",
   "/assets": "Assets & Recovery",
   "/contagion": "Contagion Risk",
   "/early-warning": "Early Warning Indicators",
+  "/formulas": "Formulas",
   "/manufacture-data": "Manufacture Data",
 };
 
@@ -64,11 +64,11 @@ function PortfolioContent() {
           <Route path="/counterparty/:id" element={<CompanyOverviewPage />} />
           <Route path="/risk" element={<RiskOverviewPage />} />
           <Route path="/relationships" element={<RelationshipsPage />} />
-          <Route path="/risk-copilot" element={<RiskCopilotPage />} />
           <Route path="/exposure" element={<ExposurePage />} />
           <Route path="/assets" element={<AssetsPage />} />
           <Route path="/contagion" element={<ContagionPage />} />
           <Route path="/early-warning" element={<EarlyWarningPage />} />
+          <Route path="/formulas" element={<FormulasPage />} />
           <Route path="/manufacture-data" element={<ManufactureDataPage />} />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>;
@@ -83,7 +83,8 @@ export function App() {
         <PortfolioContent />
         </Suspense>
       </AppShell>
-      <Toaster position="bottom-right" />
+      {/* offset keeps toasts above the Risk Copilot launcher in the same corner */}
+      <Toaster position="bottom-right" offset={80} />
     </AppStateProvider>
   );
 }

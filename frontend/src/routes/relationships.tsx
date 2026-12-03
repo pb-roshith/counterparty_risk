@@ -49,6 +49,8 @@ export function RelationshipsPage() {
     return { ...dossier.graph, edges, nodes };
   }, [dossier.graph, rows]);
   const selectedDirectNode = directNodes.find((node) => node.id === selectedDirectId);
+  const nodeLabels = useMemo(() => new Map(dossier.graph.nodes.map((node) => [node.id, node.label])), [dossier.graph.nodes]);
+  const label = (id: string) => nodeLabels.get(id) ?? entityLabel(id);
 
   return (
     <div className="space-y-5">
@@ -106,11 +108,10 @@ export function RelationshipsPage() {
         onSelectNode={(node) => {
           if (graphLevel === "LEVEL_1" && directNodeIds.has(node.id)) {
             setSelectedDirectId(node.id);
-          } else {
-            openDetail(nodeDetail(node));
           }
+          openDetail(nodeDetail(node, dossier.relationships, label));
         }}
-        onSelectEdge={(edge) => openDetail(edgeDetail(edge))}
+        onSelectEdge={(edge) => openDetail(edgeDetail(edge, dossier.relationships, label))}
       />
 
       <Section
@@ -136,16 +137,16 @@ export function RelationshipsPage() {
               {rows.map((rel) => (
                 <tr
                   key={rel.relationshipId}
-                  onClick={() => openDetail(relationshipDetail(rel))}
+                  onClick={() => openDetail(relationshipDetail(rel, label))}
                   className="cursor-pointer border-b border-border/70 last:border-0 hover:bg-surface-muted"
                 >
-                  <td className="px-4 py-2.5 font-medium text-foreground">{dossier.graph.nodes.find((node) => node.id === rel.entityA)?.label ?? entityLabel(rel.entityA)}</td>
+                  <td className="px-4 py-2.5 font-medium text-foreground">{label(rel.entityA)}</td>
                   <td className="px-4 py-2.5">
                     <span className="rounded-sm border border-border bg-surface-muted px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                       {rel.type}
                     </span>
                   </td>
-                  <td className="px-4 py-2.5 font-medium text-foreground">{dossier.graph.nodes.find((node) => node.id === rel.entityB)?.label ?? entityLabel(rel.entityB)}</td>
+                  <td className="px-4 py-2.5 font-medium text-foreground">{label(rel.entityB)}</td>
                   <td className="px-4 py-2.5 text-xs">{rel.level.replace("_", " ")}</td>
                   <td className="num px-4 py-2.5 text-right">{formatPct(rel.strength)}</td>
                   <td className="px-4 py-2.5 text-xs">{confidenceLabel[rel.confidence]}</td>

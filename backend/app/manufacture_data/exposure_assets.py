@@ -61,7 +61,7 @@ def enrich_record(record: dict, rng: random.Random) -> dict:
     names = {node["id"]: node["label"] for node in record["graph_data"]["nodes"]}
     guarantees = []
     for relation in record["relationships"]:
-        if relation["type"] != "GUARANTEES" or relation["entityB"] != center:
+        if relation["taxonomyId"] not in {"TX-L1-06", "TX-L1-07"} or relation["entityB"] != center:
             continue
         guarantees.append({"id": relation["relationshipId"], "guarantorId": relation["entityA"],
                            "guarantorName": names[relation["entityA"]], "beneficiaryEntityId": center,

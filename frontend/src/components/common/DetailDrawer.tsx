@@ -1,6 +1,8 @@
+import { useState } from "react";
 import { Link } from "react-router";
-import { Network, Play } from "lucide-react";
+import { ChevronDown, ChevronUp, Network, Play } from "lucide-react";
 
+import type { WorkoutStep } from "@/types/risk";
 import { cn } from "@/lib/utils";
 import { riskStyle } from "@/lib/risk";
 import { Button } from "@/components/ui/button";
@@ -21,6 +23,47 @@ const actionIcon = (label: string) => {
   if (label.toLowerCase().includes("graph")) return Network;
   return Play;
 };
+
+/** One workout line; steps with `children` get an up/down arrow that reveals the next level of working. */
+export function WorkoutItem({ step, index, className }: { step: WorkoutStep; index: number; className?: string }) {
+  const [open, setOpen] = useState(false);
+  const children = step.children ?? [];
+  return (
+    <li className={cn("rounded-md border px-3 py-2", className)}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-[11px] font-medium text-muted-foreground">
+            <span className="num mr-1.5">{index + 1}.</span>{step.label}
+          </p>
+          {(step.work !== "" || step.result !== "") && (
+            <p className="num mt-0.5 break-words text-[13px] leading-relaxed text-foreground">
+              {step.work}{step.result !== "" && <> = <span className="font-semibold">{step.result}</span></>}
+            </p>
+          )}
+        </div>
+        {children.length > 0 && (
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-label={open ? `Hide working for ${step.label}` : `Show working for ${step.label}`}
+            title={open ? "Hide working" : "Show working"}
+            onClick={() => setOpen((value) => !value)}
+            className="mt-0.5 shrink-0 rounded border border-border p-0.5 text-muted-foreground hover:bg-surface-muted hover:text-foreground"
+          >
+            {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+          </button>
+        )}
+      </div>
+      {open && (
+        <ol className="mt-2 space-y-2 border-l-2 border-border pl-2">
+          {children.map((child, i) => (
+            <WorkoutItem key={`${child.label}-${i}`} step={child} index={i} className="border-border/70 bg-surface" />
+          ))}
+        </ol>
+      )}
+    </li>
+  );
+}
 
 /**
  * Reusable right-side drawer. Every clickable risk, relationship, entity,
@@ -92,6 +135,46 @@ export function DetailDrawer() {
             </div>
           )}
 
+          {!!detail.relationshipEvidence?.length && (
+            <section aria-label="Evidence and key attributes">
+              <h3 className="label-caps">Evidence and key attributes</h3>
+              <div className="mt-2 space-y-3">
+                {detail.relationshipEvidence.map((relationship) => (
+                  <div key={relationship.id} className="rounded-md border border-border px-3 py-2">
+                    <h4 className="text-sm font-semibold">{relationship.title}</h4>
+                    <p className="mt-1 text-xs text-muted-foreground">{relationship.connection}</p>
+                    <dl className="mt-2 divide-y divide-border/70">
+                      {relationship.rows.map((row) => (
+                        <div key={row.label} className="grid grid-cols-[2fr_3fr] gap-3 py-2 text-xs">
+                          <dt className="text-muted-foreground">{row.label}</dt>
+                          <dd className="break-words font-medium text-foreground">{row.value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {detail.workout && detail.workout.length > 0 && (
+            <div>
+              <p className="label-caps">Workout</p>
+              <ol className="mt-2 space-y-2">
+                {detail.workout.map((step, index) => {
+                  const final = index === detail.workout!.length - 1;
+                  return (
+                    <WorkoutItem
+                      key={`${step.label}-${index}`}
+                      step={step}
+                      index={index}
+                      className={final ? cn("border-border-strong", s?.bg ?? "bg-surface-muted") : "border-border/70"}
+                    />
+                  );
+                })}
+              </ol>
+            </div>
+          )}
 
           {detail.lastUpdated && (
             <p className="num text-[11px] text-muted-foreground">Last updated {detail.lastUpdated}</p>

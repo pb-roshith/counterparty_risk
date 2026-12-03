@@ -142,8 +142,24 @@ class Neo4jGraphRepository:
         return True
 
     def delete_counterparty(self, entity_id: str) -> None:
+        self.delete_counterparties({entity_id})
+
+    def delete_counterparties(self, entity_ids: set[str]) -> None:
         self.driver.execute_query(
-            "MATCH (n:CanonicalEntity {canonical_entity_id: $id}) DETACH DELETE n", id=entity_id)
+            "MATCH (n:CanonicalEntity) "
+            "WHERE n.canonical_entity_id IN $ids OR "
+            "(n.provenance = 'DEMO' AND n.canonical_entity_id STARTS WITH 'LINK-MFG-' "
+            "AND substring(n.canonical_entity_id, 5, 20) IN $ids) "
+            "DETACH DELETE n",
+            ids=list(entity_ids),
+        )
+        self.driver.execute_query(
+            "MATCH (e:Evidence {source_system: 'SYNTHETIC_GENERATOR'}) "
+            "WHERE e.source_record_id IN $ids OR "
+            "(e.source_record_id STARTS WITH 'REL-MFG-' AND substring(e.source_record_id, 4, 20) IN $ids) "
+            "DETACH DELETE e",
+            ids=list(entity_ids),
+        )
 
     def bootstrap(self) -> None:
         for statement in self.SCHEMA:

@@ -5,6 +5,7 @@ from math import prod
 import re
 from uuid import uuid4
 
+from app.configuration import formulas
 from app.configuration.registry import methodology, relationship_definition
 from app.models import Relationship, ScoreInputs
 
@@ -25,7 +26,7 @@ def band(score: float, kind: str = "relationship") -> str:
 
 
 def confidence_band(score: float) -> str:
-    return "Very High" if score >= 90 else "High" if score >= 75 else "Medium" if score >= 50 else "Low"
+    return next(label for floor, label in reversed(methodology()["confidence_bands"]) if score >= floor)
 
 
 def relationship_score(relationship: Relationship) -> dict:
@@ -125,14 +126,14 @@ def confidence_score(source_quality: float, data_freshness: float, verification_
     if any(not 0 <= value <= 100 for value in (source_quality, data_freshness, verification_status)):
         raise ValueError("Confidence components must be 0 to 100")
     weights = methodology()["confidence_weights"]
-    return sum(value * weights[key] for key, value in (("source_quality", source_quality), ("data_freshness", data_freshness), ("verification_status", verification_status)))
+    return formulas.weighted_score("confidence", {"source_quality": source_quality, "data_freshness": data_freshness, "verification_status": verification_status}, weights)
 
 
 def stress_score(financial_liquidity: float, credit_market: float, operational_legal_reputation: float) -> float:
     if any(not 0 <= value <= 100 for value in (financial_liquidity, credit_market, operational_legal_reputation)):
         raise ValueError("Stress components must be 0 to 100")
     weights = methodology()["stress_weights"]
-    return sum(value * weights[key] for key, value in (("financial_liquidity", financial_liquidity), ("credit_market", credit_market), ("operational_legal_reputation", operational_legal_reputation)))
+    return formulas.weighted_score("stress", {"financial_liquidity": financial_liquidity, "credit_market": credit_market, "operational_legal_reputation": operational_legal_reputation}, weights)
 
 
 def exposure_factor(connected_ead: float, applicable_limit: float | None) -> float:
@@ -158,8 +159,9 @@ def final_risk(standalone: float, network: float, concentration: float, event: f
     if any(not 0 <= value <= 100 for value in (standalone, network, concentration, event)):
         raise ValueError("Final score components must be 0 to 100")
     weights = methodology()["final_weights"]
-    inputs = {"standalone": standalone, "network": network, "concentration": concentration, "event": event}
-    score = cap(sum(inputs[key] * weights[key] for key in inputs))
+    terms = {"standalone": standalone, "network": network, "concentration": concentration, "event": event}
+    inputs = {key: formulas.resolve(f"final.{key}", value) for key, value in terms.items()}
+    score = cap(formulas.weighted_score("final", terms, weights))
     return {"score": round(score, 4), "band": band(score, "final"), "inputs": inputs,
             "weights": weights, "methodology_version": methodology()["version"],
             "calculated_at": datetime.now(timezone.utc).isoformat()}
@@ -194,6 +196,7 @@ def calculate_counterparty(inputs: ScoreInputs, relationships: list[Relationship
             strongest_by_dependency[key] = row
     contributions = list(strongest_by_dependency.values())
     network = network_risk([row["contribution"] for row in contributions])
+    formulas.add_context(network=network)
     result = final_risk(inputs.standalone, network, inputs.concentration, inputs.event)
     result["evidence_ids"] = list(dict.fromkeys(inputs.evidence_ids + [evidence for row in contributions for evidence in row["evidence_ids"]]))
     result["source_timestamps"] = {key: timestamp.isoformat() for key, timestamp in inputs.source_timestamps.items()}

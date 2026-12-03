@@ -27,6 +27,7 @@ export const riskDetail = (risk: Risk): DetailPayload => ({
   score: risk.score.score,
   narrative: risk.summary.startsWith("Calculated from synthetic inputs using ") ? undefined : risk.summary,
   reasons: risk.reasons.map((reason) => reason.replace(/^Illustrative formula:\s*/i, "")),
+  workout: risk.workout,
   provenance: risk.score.provenance,
   rows: [
     { label: "Exposure", value: formatMoney(risk.exposure) },
@@ -65,14 +66,26 @@ export const driverDetail = (driver: RiskDriver): DetailPayload => ({
   ],
 });
 
-export const relationshipDetail = (rel: Relationship): DetailPayload => ({
+const relationshipEvidence = (rels: Relationship[], label: (id: string) => string): DetailPayload["relationshipEvidence"] =>
+  rels.flatMap((rel) => {
+    const rows = Object.entries(rel.keyAttributes ?? {}).map(([label, value]) => ({ label, value }));
+    return rows.length ? [{
+      id: rel.relationshipId,
+      title: rel.type,
+      connection: `${rel.level.replace("_", " ")} \u00b7 ${label(rel.entityA)} \u2192 ${label(rel.entityB)}`,
+      rows,
+    }] : [];
+  });
+
+export const relationshipDetail = (rel: Relationship, label = entityLabel): DetailPayload => ({
   kind: "RELATIONSHIP",
-  title: `${entityLabel(rel.entityA)} → ${entityLabel(rel.entityB)}`,
+  title: `${label(rel.entityA)} → ${label(rel.entityB)}`,
   subtitle: rel.type,
   narrative: rel.definition,
   reasons: [rel.riskRelevance],
   provenance: rel.provenance,
   lastUpdated: rel.lastRefreshed,
+  relationshipEvidence: relationshipEvidence([rel], label),
   rows: [
     { label: "Relationship ID", value: rel.relationshipId },
     { label: "Taxonomy ID", value: rel.taxonomyId },
@@ -94,9 +107,9 @@ export const relationshipDetail = (rel: Relationship): DetailPayload => ({
   ],
 });
 
-export const edgeDetail = (edge: GraphEdge): DetailPayload => {
-  const rel = relationships.find((r) => r.relationshipId === edge.relationshipId);
-  if (rel) return { ...relationshipDetail(rel), riskLevel: edge.riskLevel };
+export const edgeDetail = (edge: GraphEdge, register = relationships, label = entityLabel): DetailPayload => {
+  const rel = register.find((r) => r.relationshipId === edge.relationshipId);
+  if (rel) return { ...relationshipDetail(rel, label), riskLevel: edge.riskLevel };
   return {
     kind: "RELATIONSHIP",
     title: edge.type,
@@ -105,15 +118,16 @@ export const edgeDetail = (edge: GraphEdge): DetailPayload => {
   };
 };
 
-export const nodeDetail = (node: GraphNode): DetailPayload => {
-  const rels = relationships.filter((r) => r.entityA === node.id || r.entityB === node.id);
+export const nodeDetail = (node: GraphNode, register = relationships, label = entityLabel): DetailPayload => {
+  const rels = register.filter((r) => r.entityA === node.id || r.entityB === node.id);
   return {
     kind: "ENTITY",
     title: node.label,
     subtitle: `${node.nodeRole} · ${node.entityType.toLowerCase()}`,
     riskLevel: node.riskLevel,
+    relationshipEvidence: relationshipEvidence(rels, label),
     narrative: `${node.label} is connected to the counterparty through ${rels.length} mapped relationship(s) in the taxonomy.`,
-    reasons: rels.slice(0, 4).map((r) => `${r.type} — ${r.definition}`),
+    reasons: [...new Set(rels.map((r) => `${r.type} — ${r.definition}`))].slice(0, 4),
     provenance: "DEMO",
     rows: [
       { label: "Entity ID", value: node.id },
@@ -174,6 +188,10 @@ export const assetDetail = (asset: Asset): DetailPayload => ({
     { label: "Post-haircut value", value: formatMoney({ ...asset.collateralValue, amount: asset.collateralValue.amount * (1 - asset.haircutPct / 100) }) },
     { label: "Ownership", value: asset.ownership },
   ],
+  workout: [
+    { label: "Post-haircut value", work: `${asset.collateralValue.amount} × (1 − ${asset.haircutPct} ÷ 100)`,
+      result: formatMoney({ ...asset.collateralValue, amount: asset.collateralValue.amount * (1 - asset.haircutPct / 100) }) },
+  ],
   actions: [{ label: "View Evidence", to: "/evidence" }],
 });
 
@@ -193,6 +211,7 @@ export const indicatorDetail = (ind: EarlyWarningIndicator): DetailPayload => ({
     { label: "Status", value: ind.status },
     ...(ind.formula ? [{ label: "Calculation and inputs", value: ind.formula }] : []),
   ],
+  workout: ind.workout,
   actions: [
     { label: "View Evidence", to: "/evidence" },
     { label: "View Graph", to: "/relationships" },

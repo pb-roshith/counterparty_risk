@@ -94,27 +94,74 @@ def fallback_tools(question: str) -> list[str]:
     return names[:5]
 
 
+def _money(value) -> str:
+    if not isinstance(value, dict) or value.get("amount") is None:
+        return "not available"
+    return f"{value['amount']} {value.get('currency', 'INR')} {value.get('unit', 'Cr')}"
+
+
+def _section(tool_results: dict[str, dict], name: str) -> dict:
+    return (tool_results.get(name) or {}).get("data") or {}
+
+
 def factual_answer(question: str, tool_results: dict[str, dict]) -> str:
-    detail = (tool_results.get("get_counterparty_details") or {}).get("data") or {}
+    """Readable answer built only from retrieved records, one line per fact, for when no LLM answer is usable."""
+    detail = _section(tool_results, "get_counterparty_details")
     company = detail.get("company") or {}
     name = company.get("name", detail.get("entity_id", "The counterparty"))
-    parts = []
-    risk = (tool_results.get("get_risk_assessment") or {}).get("data") or {}
+    lines: list[str] = []
+
+    risk = _section(tool_results, "get_risk_assessment")
     if risk.get("risk"):
         score = risk["risk"]
-        parts.append(f"risk score {score.get('score')} ({score.get('band', 'unknown band')})")
-    exposure = (tool_results.get("get_exposure") or {}).get("data") or {}
+        lines += ["Risk", f"- Overall risk score: {score.get('score')} ({score.get('band', company.get('riskLevel', 'unknown band'))})"]
+        for category, value in (risk.get("category_scores") or {}).items():
+            if isinstance(value, dict) and value.get("score") is not None:
+                lines.append(f"- {category}: {value['score']}")
+
+    exposure = _section(tool_results, "get_exposure")
     if exposure.get("exposure"):
-        parts.append(f"EAD {exposure['exposure'].get('ead')} INR Cr")
-    assets = (tool_results.get("get_assets_recovery") or {}).get("data") or {}
-    if assets.get("estimated_recovery"):
-        parts.append(f"estimated recovery {assets['estimated_recovery'].get('amount')} INR Cr")
-    graph = (tool_results.get("get_relationship_graph") or {}).get("data") or {}
+        ead = exposure["exposure"]
+        lines += ["", "Exposure", f"- EAD: {ead.get('ead')} INR Cr (PD {ead.get('pd')}, LGD {ead.get('lgd')})"]
+        for label, key in (("Funded", "funded_exposure"), ("Unfunded", "unfunded_exposure"),
+                           ("Potential future exposure", "potential_future_exposure"), ("Net exposure", "net_exposure")):
+            if exposure.get(key):
+                lines.append(f"- {label}: {_money(exposure[key])}")
+
+    recovery = _section(tool_results, "get_assets_recovery")
+    if recovery:
+        if recovery.get("assets"):
+            lines += ["", "Assets"]
+            for asset in recovery["assets"]:
+                encumbrance = str(asset.get("encumbrance", "")).replace("_", " ").lower()
+                lines.append(f"- {asset.get('type') or asset.get('name')}: value {_money(asset.get('value'))}, "
+                             f"collateral value {_money(asset.get('collateralValue'))}, haircut {asset.get('haircutPct')}%"
+                             + (f", {encumbrance}" if encumbrance else ""))
+        lines += ["", "Collateral and recovery"]
+        if recovery.get("collateral_market_value"):
+            lines.append(f"- Collateral market value: {_money(recovery['collateral_market_value'])}")
+        if recovery.get("collateral_haircut") is not None:
+            lines.append(f"- Collateral haircut: {recovery['collateral_haircut']}")
+        if recovery.get("collateral"):
+            lines.append(f"- Eligible collateral: {_money(recovery['collateral'])}")
+        lines.append(f"- Estimated recovery: {_money(recovery.get('estimated_recovery'))}")
+        for guarantee in recovery.get("guarantees") or []:
+            lines.append(f"- Guarantee from {guarantee.get('guarantorName', guarantee.get('guarantorId'))}: "
+                         f"{_money(guarantee.get('amount'))} ({str(guarantee.get('enforceability', 'unknown')).lower()} enforceability)")
+
+    graph = _section(tool_results, "get_relationship_graph")
     if graph.get("connections"):
-        parts.append(f"{len(graph['connections'])} connected entities within two hops")
-    warnings = (tool_results.get("get_early_warning") or {}).get("data") or {}
-    if warnings.get("early_warning_indicators") is not None:
-        parts.append(f"{len(warnings['early_warning_indicators'])} early warning indicators")
-    if not parts:
+        lines += ["", "Connected entities (within two hops)"]
+        for row in graph["connections"][:10]:
+            entity = row.get("entity") or {}
+            lines.append(f"- {entity.get('legal_name') or entity.get('canonical_entity_id') or row}")
+
+    warnings = _section(tool_results, "get_early_warning")
+    if warnings.get("early_warning_indicators"):
+        lines += ["", "Early warning indicators"]
+        for item in warnings["early_warning_indicators"]:
+            lines.append(f"- {item.get('indicator')}: {item.get('current')} (threshold {item.get('threshold')}, {item.get('status')})")
+
+    if not lines:
         return f"{name} is a synthetic counterparty. No matching facts were found for that question."
-    return f"{name}: " + "; ".join(parts) + ". These figures are synthetic."
+    return f"{name} (synthetic data)\n\n" + "\n".join(lines).strip()

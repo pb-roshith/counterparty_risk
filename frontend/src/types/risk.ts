@@ -151,6 +151,7 @@ export interface RelationshipTaxonomyEntry {
 
 export interface Relationship {
   relationshipId: string;
+  keyAttributes?: Record<string, string>;
   taxonomyId: string;
   level: RelationshipLevel;
   category: string;
@@ -193,6 +194,15 @@ export type RiskCategory =
   | "Legal"
   | "Collateral";
 
+/** One line of a formula's worked calculation: `label = work = result`. */
+export interface WorkoutStep {
+  label: string;
+  work: string;
+  result: string;
+  /** Optional drill-down: the sub-calculation behind this step, nested to any depth. */
+  children?: WorkoutStep[] | undefined;
+}
+
 export interface RiskScore {
   score: number;
   level: RiskLevel;
@@ -200,6 +210,7 @@ export interface RiskScore {
   trend: Trend;
   provenance: Provenance;
   asOf: string;
+  workout?: WorkoutStep[] | undefined;
 }
 
 export interface Risk {
@@ -210,6 +221,7 @@ export interface Risk {
   /** Materiality 0–1, drives node size on the Risk Source Map. */
   materiality: number;
   reasons: string[];
+  workout?: WorkoutStep[] | undefined;
   exposure?: Money | undefined;
   potentialImpact: RiskLevel;
   sourceIds: string[];
@@ -395,6 +407,7 @@ export interface EarlyWarningIndicator {
   status: "Breached" | "Watch" | "Within Threshold";
   category: string;
   formula?: string | undefined;
+  workout?: WorkoutStep[] | undefined;
   provenance?: Provenance | undefined;
 }
 

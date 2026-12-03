@@ -8,11 +8,11 @@ import {
   Gauge,
   LayoutDashboard,
   Network,
-  MessageSquareText,
   Search,
   DatabaseZap,
   ShieldAlert,
   Signal,
+  Sigma,
   Vault,
   Wallet,
 } from "lucide-react";
@@ -33,6 +33,7 @@ import { DemoBadge, RiskBadge } from "@/components/common/primitives";
 import { CounterpartySelector } from "@/components/shell/CounterpartySelector";
 import { GlobalSearch } from "@/components/shell/GlobalSearch";
 import { DetailDrawer } from "@/components/common/DetailDrawer";
+import { RiskCopilotWidget } from "@/components/copilot/RiskCopilotWidget";
 import { useAppState } from "@/state/app-state";
 
 const nav = [
@@ -40,11 +41,11 @@ const nav = [
   { to: "/counterparties", label: "Counterparties", icon: Building2 },
   { to: "/risk", label: "Risk Overview", icon: Gauge },
   { to: "/relationships", label: "Relationship Graph", icon: Network },
-  { to: "/risk-copilot", label: "Risk Copilot", icon: MessageSquareText },
   { to: "/exposure", label: "Exposure", icon: Wallet },
   { to: "/assets", label: "Assets & Recovery", icon: Vault },
   { to: "/contagion", label: "Contagion Risk", icon: ShieldAlert },
   { to: "/early-warning", label: "Early Warning Indicators", icon: Signal },
+  { to: "/formulas", label: "Formulas", icon: Sigma },
   { to: "/manufacture-data", label: "Manufacture Data", icon: DatabaseZap },
 ] as const;
 
@@ -131,6 +132,8 @@ function SidebarBrand() {
 
 function CompanyContextBar() {
   const { company, dossier, counterparties, setSelectorOpen } = useAppState();
+  const pathname = useLocation().pathname;
+  if (pathname.startsWith("/counterparties") || pathname.startsWith("/formulas") || pathname.startsWith("/manufacture-data")) return null;
   if (counterparties.length === 0) return <div className="border-b border-border bg-surface px-4 py-3 text-sm text-muted-foreground lg:px-6">No counterparty selected</div>;
   const s = riskStyle(company.riskLevel);
 
@@ -225,6 +228,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <CounterpartySelector />
       <DetailDrawer />
+      <RiskCopilotWidget />
     </div>
   );
 }

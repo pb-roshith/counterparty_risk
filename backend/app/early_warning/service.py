@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.configuration.formulas import weighted_score
 from app.configuration.registry import methodology
 
 
@@ -24,7 +25,7 @@ def sector_stress(industry_default_rate_score: float, rating_downgrades_score: f
     if any(not 0 <= value <= 100 for value in values):
         raise ValueError("Sector components must be 0 to 100")
     weights = methodology()["early_warning"]["sector_stress_weights"]
-    score = sum(value * weights[key] for key, value in zip(("industry_default_rate", "rating_downgrades", "market_indicators"), values))
+    score = weighted_score("sector", dict(zip(("industry_default_rate", "rating_downgrades", "market_indicators"), values)), weights)
     severity = _severity(score, methodology()["early_warning"]["sector_stress_thresholds"])
     return {"signal": "Sector Stress", "score": round(score, 4), "severity": severity,
             "weights": weights}

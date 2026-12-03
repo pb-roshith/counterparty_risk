@@ -11,7 +11,7 @@ import {
 import { DEFAULT_COUNTERPARTY_ID, getDossier } from "@/data/demo";
 import { assessDemoCategories, deleteCounterparty as deleteCounterpartyRecord, fetchManufacturedCounterparties, fetchRiskSummary,
   type BackendRiskSummary, type DemoCategoryAssessment, type ManufacturedCounterparty } from "@/lib/api";
-import type { Company, ContagionPath, CounterpartyDossier, Provenance, RiskLevel } from "@/types/risk";
+import type { Company, ContagionPath, CounterpartyDossier, Provenance, RiskLevel, WorkoutStep } from "@/types/risk";
 
 function twoHopPaths(record: ManufacturedCounterparty): ContagionPath[] {
   const center = record.company.id;
@@ -64,6 +64,9 @@ export interface DetailPayload {
   /** "Why?" bullets — the reasoning behind the assessment. */
   reasons?: string[] | undefined;
   rows?: DetailRow[] | undefined;
+  relationshipEvidence?: { id: string; title: string; connection: string; rows: DetailRow[] }[] | undefined;
+  /** Step-by-step calculation of the formula, shown at the bottom of the drawer. */
+  workout?: WorkoutStep[] | undefined;
   narrative?: string | undefined;
   evidenceIds?: string[] | undefined;
   provenance?: Provenance | undefined;
@@ -214,6 +217,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         trend: "FLAT" as const,
         provenance: backendRisk.synthetic_data ? "DEMO" as const : "CALCULATED" as const,
         asOf: backendRisk.final_risk.calculated_at,
+        workout: backendRisk.workout,
       },
     };
   }, [counterpartyId, backendRisk, dossierFor, demoCategory]);

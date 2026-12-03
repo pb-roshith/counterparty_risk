@@ -1,6 +1,6 @@
 import { Link } from "react-router";
 import { useState } from "react";
-import { LoaderCircle, Network } from "lucide-react";
+import { Download, FileText, LoaderCircle, Network, Share2, ShieldAlert, Wallet } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { formatMoney, riskStyle } from "@/lib/risk";
@@ -88,14 +88,32 @@ export function DashboardPage() {
         </div>
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {([
-            ["exposure", "Exposure"],
-            ["contagion", "Contagion Risk"],
-            ["risk-overview", "Risk Overview"],
-          ] as const).map(([section, title]) => (
-            <div className="panel flex min-h-32 flex-col justify-between gap-4 p-4" key={section}>
-              <h3 className="font-semibold">{title}</h3>
-              <Button type="button" size="sm" disabled={generating.includes(section)} onClick={() => void downloadReport(section)}>
-                {generating.includes(section) ? <><LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> Generating PDF…</> : "Generate report"}
+            ["exposure", "Exposure", Wallet, "Gross and net exposure, limits and utilisation."],
+            ["contagion", "Contagion Risk", Share2, "Spillover paths across linked counterparties."],
+            ["risk-overview", "Risk Overview", ShieldAlert, "Overall score, category drivers and key signals."],
+          ] as const).map(([section, title, Icon, blurb]) => (
+            <div
+              className="panel group flex flex-col gap-4 border-t-2 border-t-primary p-5 transition-shadow hover:shadow-md"
+              key={section}
+            >
+              <div className="flex items-start gap-3">
+                <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                  <Icon className="size-5" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-semibold">{title}</h3>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      <FileText className="size-3" aria-hidden="true" /> PDF
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm text-muted-foreground">{blurb}</p>
+                </div>
+              </div>
+              <Button type="button" size="sm" className="mt-auto gap-2" disabled={generating.includes(section)} onClick={() => void downloadReport(section)}>
+                {generating.includes(section)
+                  ? <><LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> Generating PDF…</>
+                  : <><Download className="size-4" aria-hidden="true" /> Generate report</>}
               </Button>
             </div>
           ))}

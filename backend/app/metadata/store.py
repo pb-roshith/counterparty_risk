@@ -9,7 +9,7 @@ from sqlalchemy import DateTime, Float, ForeignKey, JSON, String, Text, create_e
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from app.configuration.registry import methodology
+from app.configuration.registry import base_methodology, methodology
 
 
 class Base(DeclarativeBase):
@@ -168,7 +168,7 @@ class MetadataStore:
         self.publish_reference()
 
     def publish_reference(self):
-        config = methodology()
+        config = base_methodology()
         with Session(self.engine) as session:
             current = session.get(ConfigurationVersion, config["version"])
             payload = json.dumps(config, sort_keys=True)
@@ -223,14 +223,17 @@ class MetadataStore:
             return {row.entity_id: ScoreInputs.model_validate_json(row.payload) for row in session.scalars(select(RiskInputRecord)).all()}
 
     def delete_counterparty(self, entity_id: str) -> None:
+        self.delete_counterparties({entity_id})
+
+    def delete_counterparties(self, entity_ids: set[str]) -> None:
         with Session(self.engine) as session:
             for model in (ManufacturedExposure, ManufacturedExposureBreakdown, ManufacturedAssetsRecovery,
                           ManufacturedAsset, ManufacturedEarlyWarning, ManufacturedEarlyWarningIndicator,
                           ManufacturedContagion, ManufacturedRisk, ManufacturedOtherInfo,
                           RiskInputRecord, RiskRun, WorkflowAction, ManufacturedDetail):
-                session.execute(delete(model).where(model.entity_id == entity_id))
+                session.execute(delete(model).where(model.entity_id.in_(entity_ids)))
             for row in session.scalars(select(ExposureRecord)).all():
-                if json.loads(row.payload).get("entity_id") == entity_id:
+                if json.loads(row.payload).get("entity_id") in entity_ids:
                     session.delete(row)
             session.commit()
 
@@ -263,6 +266,25 @@ class MetadataStore:
                                 for item in record.get("exposure_breakdown", []))
                 session.add_all(ManufacturedEarlyWarningIndicator(entity_id=entity_id, item=item)
                                 for item in record.get("early_warning_indicators", []))
+            session.commit()
+
+    def update_derived(self, entity_id: str, company: dict, risk: dict, indicators: list[dict]) -> None:
+        """Replace scores derived from stored facts after the formulas change."""
+        with Session(self.engine) as session:
+            detail = session.get(ManufacturedDetail, entity_id)
+            row = session.get(ManufacturedRisk, entity_id)
+            if detail is None or row is None:
+                return
+            detail.company = company
+            network = risk.get("network_risk_score")
+            for key, value in risk.items():
+                if key != "network_risk_score":
+                    setattr(row, key, value)
+            session.execute(delete(ManufacturedEarlyWarningIndicator).where(ManufacturedEarlyWarningIndicator.entity_id == entity_id))
+            session.add_all(ManufacturedEarlyWarningIndicator(entity_id=entity_id, item=item) for item in indicators)
+            contagion = session.get(ManufacturedContagion, entity_id)
+            if contagion is not None and network is not None:
+                contagion.network_risk_score = network
             session.commit()
 
     def manufactured_section(self, entity_id: str, section: str) -> dict | None:

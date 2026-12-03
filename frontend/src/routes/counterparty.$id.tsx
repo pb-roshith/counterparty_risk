@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Network, Trash2 } from "lucide-react";
 
 import { formatMoney, formatNumber } from "@/lib/risk";
+import { fetchCounterpartySenzing, type CounterpartySenzingDetails } from "@/lib/api";
 import { previousQuarterLabel } from "@/lib/reporting-period";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -18,6 +19,49 @@ import {
 import { RiskGauge } from "@/components/risk/RiskGauge";
 import { useAppState } from "@/state/app-state";
 
+const senzingLabels: Record<string, string> = {
+  NAME_ORG: "Organization name", NAME_TYPE: "Name type", LEI_NUMBER: "LEI",
+  NATIONAL_ID_NUMBER: "Registration number", NATIONAL_ID_TYPE: "Registration number type",
+  NATIONAL_ID_COUNTRY: "Registration number country", DUNS_NUMBER: "DUNS number",
+  ADDR_TYPE: "Address type", ADDR_LINE1: "Address line 1", ADDR_LINE2: "Address line 2",
+  ADDR_CITY: "City", ADDR_STATE: "State or region", ADDR_POSTAL_CODE: "Postal code",
+  ADDR_COUNTRY: "Address country", LINKEDIN: "LinkedIn",
+};
+
+function SenzingDetails({ id }: { id: string }) {
+  const [details, setDetails] = useState<CounterpartySenzingDetails | null | undefined>();
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchCounterpartySenzing(id, controller.signal).then((record) => {
+      if (!controller.signal.aborted) setDetails(record);
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) {
+        setError(cause instanceof Error ? cause.message : "Unable to load Senzing details.");
+      }
+    });
+    return () => controller.abort();
+  }, [id]);
+
+  return (
+    <Section title="Senzing Details" description="Organization identity and identifiers stored in Senzing.">
+      {error ? <p role="alert" className="text-sm text-destructive">{error}</p>
+        : details === undefined ? <p role="status" className="text-sm text-muted-foreground">Loading Senzing details…</p>
+        : details === null ? <p className="text-sm text-muted-foreground">No Senzing record is available for this counterparty.</p>
+        : <KeyValueList columns={2} items={[
+            { label: "Senzing entity ID", value: details.senzing_entity_id },
+            { label: "Data source", value: details.record.DATA_SOURCE },
+            { label: "Source record ID", value: details.record.RECORD_ID },
+            ...(details.record.SYNTHETIC_DATA ? [{ label: "Data type", value: "Synthetic" }] : []),
+            ...details.record.FEATURES.flatMap((feature) => Object.entries(feature).map(([key, value]) => ({
+              label: senzingLabels[key] ?? key.toLowerCase().replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase()),
+              value: String(value),
+            }))),
+          ]} />}
+    </Section>
+  );
+}
 
 export function CompanyOverviewPage() {
   const { id } = useParams();
@@ -160,6 +204,7 @@ export function CompanyOverviewPage() {
 
         </div>
       </div>
+      {id && <SenzingDetails key={id} id={id} />}
     </div>
   );
 }

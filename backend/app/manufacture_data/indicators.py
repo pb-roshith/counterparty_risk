@@ -4,7 +4,9 @@ from __future__ import annotations
 import random
 from datetime import datetime, timedelta
 
+from app.configuration.formulas import param as P, use_context
 from app.early_warning.service import sector_stress
+from app.manufacture_data.synthetic_model import Workout, fmt
 
 
 def generate_previous_inputs(record: dict, rng: random.Random) -> dict:
@@ -27,48 +29,95 @@ def generate_previous_inputs(record: dict, rng: random.Random) -> dict:
     }
 
 
-def generate_indicators(record: dict, rng: random.Random) -> list[dict]:
+def generate_indicators(record: dict, rng: random.Random | None = None) -> list[dict]:
     m, exposure, company = record["metrics"], record["exposure"], record["company"]
-    previous = record["early_warning_previous_inputs"]
+    periods = (("Current", {**m, "ead": exposure["ead"]}), ("Previous", record["early_warning_previous_inputs"]))
     date = record["generated_at"][:10]
 
-    def row(code: str, name: str, category: str, current: float, previous: float,
-            threshold: float, lower_bad: bool, formula: str, unit: str = "", decimals: int = 1) -> dict:
+    def row(code: str, name: str, category: str, measure, threshold: float, lower_bad: bool,
+            formula: str, unit: str = "", decimals: int = 1) -> dict:
+        """`measure(workout, period, inputs)` records its own steps and returns the period's value."""
+        w = Workout()
+        current, previous = (measure(w, period, inputs) for period, inputs in periods)
         breached = current <= threshold if lower_bad else current >= threshold
-        watch = current <= threshold * 1.2 if lower_bad else current >= threshold * .8
+        buffer = P("indicator.watch_buffer")
+        watch = current <= threshold * (1 + buffer) if lower_bad else current >= threshold * (1 - buffer)
         status = "Breached" if breached else "Watch" if watch else "Within Threshold"
+        trend = "DOWN" if current < previous else "UP" if current > previous else "FLAT"
+        adverse = current < previous if lower_bad else current > previous
+        c, p = fmt(current, 4), fmt(previous, 4)
+        w.note("Trend", f"current {c} vs previous {p}" + (" (lower is worse)" if lower_bad else " (higher is worse)"),
+               f"{trend}, {'adverse' if adverse else 'not adverse'}")
+        sign, factor, safe_side, worse_side = ("≤", round(1 + buffer, 6), "above", "at or below") if lower_bad else ("≥", round(1 - buffer, 6), "below", "at or above")
+        watch_level = f"watch level {fmt(threshold * factor, 4)} (threshold × {factor})"
+        if breached:
+            work = f"{c} {sign} threshold {fmt(threshold)}"
+        elif watch:
+            work = f"{c} is {safe_side} threshold {fmt(threshold)} but {worse_side} {watch_level}"
+        else:
+            work = f"{c} is {safe_side} {watch_level}"
+        w.note("Status", work, status)
         return {"id": f"EWI-{company['id']}-{code}", "indicator": name, "category": category,
                 "current": f"{current:,.{decimals}f}{unit}", "previous": f"{previous:,.{decimals}f}{unit}",
-                "trend": "DOWN" if current < previous else "UP" if current > previous else "FLAT",
-                "adverse": current < previous if lower_bad else current > previous,
-                "threshold": f"{'≤' if lower_bad else '≥'} {threshold:,.{decimals}f}{unit}",
+                "trend": trend, "adverse": adverse,
+                "threshold": f"{sign} {threshold:,.{decimals}f}{unit}",
                 "status": status, "riskLevel": "HIGH" if breached else "MODERATE" if watch else "LOW",
-                "date": date, "formula": formula, "provenance": "DEMO"}
+                "date": date, "formula": formula, "workout": w.steps, "provenance": "DEMO"}
 
-    net_debt = max(0, m["debt"] - m["cash"])
-    leverage = net_debt / max(m["ebitda"], .01)
-    previous_leverage = max(0, previous["debt"] - previous["cash"]) / max(previous["ebitda"], .01)
-    utilization = exposure["ead"] / max(m["limit"], .01) * 100
-    previous_utilization = previous["ead"] / max(previous["limit"], .01) * 100
-    sector = sector_stress(m["sector_stress_index"], m["country_risk_index"], m["incident_rate"])["score"]
-    previous_sector = sector_stress(previous["sector_stress_index"], previous["country_risk_index"], previous["incident_rate"])["score"]
+    def leverage(w: Workout, period: str, p: dict) -> float:
+        net_debt = w.step(f"{period} net debt", f"max(0, debt − cash) = max(0, {fmt(p['debt'])} − {fmt(p['cash'])})",
+                          max(0, p["debt"] - p["cash"]))
+        return w.step(f"{period} net debt / EBITDA", f"{fmt(net_debt)} ÷ max(EBITDA {fmt(p['ebitda'])}, 0.01)",
+                      net_debt / max(p["ebitda"], .01), 4)
+
+    def covenant(w: Workout, period: str, p: dict) -> float:
+        return w.step(f"{period} covenant headroom (%)", f"{fmt(p['covenant_headroom'], 4)} × 100", p["covenant_headroom"] * 100, 4)
+
+    def utilization(w: Workout, period: str, p: dict) -> float:
+        return w.step(f"{period} utilisation (%)", f"EAD {fmt(p['ead'])} ÷ max(limit {fmt(p['limit'])}, 0.01) × 100",
+                      p["ead"] / max(p["limit"], .01) * 100, 4)
+
+    def stored(key: str, label: str):
+        def measure(w: Workout, period: str, p: dict) -> float:
+            return w.step(f"{period} {label}", "stored value", p[key], 4)
+        return measure
+
+    def sector(w: Workout, period: str, p: dict) -> float:
+        with use_context({f"var:{key}": value for key, value in p.items() if isinstance(value, (int, float))}):
+            result = sector_stress(p["sector_stress_index"], p["country_risk_index"], p["incident_rate"])
+        weights = result["weights"]
+        return w.step(f"{period} sector stress", f"{fmt(weights['industry_default_rate'])} × sector stress index {fmt(p['sector_stress_index'])}"
+                      f" + {fmt(weights['rating_downgrades'])} × country risk index {fmt(p['country_risk_index'])}"
+                      f" + {fmt(weights['market_indicators'])} × incident rate {fmt(p['incident_rate'])}", result["score"], 4)
 
     return [
-        row("LEVERAGE", "Net debt / EBITDA", "Leverage", leverage, previous_leverage, 5.5, False,
+        row("LEVERAGE", "Net debt / EBITDA", "Leverage", leverage, P("indicator.leverage"), False,
             "(Debt − cash) ÷ EBITDA; both periods use stored manufactured inputs.", "x"),
-        row("COVENANT", "Covenant headroom", "Credit", m["covenant_headroom"] * 100,
-            previous["covenant_headroom"] * 100, 10, True, "Stored covenant headroom × 100 for each period.", "%"),
-        row("UTILIZATION", "Bank exposure utilisation", "Exposure", utilization, previous_utilization, 90, False,
+        row("COVENANT", "Covenant headroom", "Credit", covenant, P("indicator.covenant"), True, "Stored covenant headroom × 100 for each period.", "%"),
+        row("UTILIZATION", "Bank exposure utilisation", "Exposure", utilization, P("indicator.utilization"), False,
             "Stored exposure at default ÷ stored applicable limit × 100 for each period.", "%"),
-        row("SUPPLIER", "Top supplier concentration", "Supplier", m["supplier_share"],
-            previous["supplier_share"], 30, False,
+        row("SUPPLIER", "Top supplier concentration", "Supplier", stored("supplier_share", "top supplier share"), P("indicator.supplier"), False,
             "Stored largest-supplier share for each manufactured period.", "%"),
-        row("CUSTOMER", "Top customer concentration", "Customer", m["customer_revenue_share"],
-            previous["customer_revenue_share"], 40, False,
+        row("CUSTOMER", "Top customer concentration", "Customer", stored("customer_revenue_share", "top customer revenue share"), P("indicator.customer"), False,
             "Stored largest-customer revenue share for each manufactured period.", "%"),
-        row("COUNTRY", "Country risk score", "Country", m["country_risk_index"],
-            previous["country_risk_index"], 40, False,
+        row("COUNTRY", "Country risk score", "Country", stored("country_risk_index", "country risk index"), P("indicator.country"), False,
             "Stored normalized country risk index for each period; methodology requires an approved source for live use.", decimals=0),
-        row("SECTOR", "Sector stress index", "Sector", sector, previous_sector, 60, False,
-            "50% sector stress index + 30% country risk index + 20% incident rate, calculated from each period's stored inputs.", decimals=0),
+        row("SECTOR", "Sector stress index", "Sector", sector, P("indicator.sector"), False,
+            f"{P('sector.industry_default_rate'):.0%} sector stress index + {P('sector.rating_downgrades'):.0%} country risk index + {P('sector.market_indicators'):.0%} incident rate, calculated from each period's stored inputs.", decimals=0),
     ]
+
+
+def attach_indicator_workouts(record: dict) -> dict:
+    """Add workouts to stored indicators, recomputed from stored current and previous inputs.
+
+    A workout is attached only when recomputing reproduces the stored reading exactly.
+    """
+    try:
+        fresh = {row["id"]: row for row in generate_indicators(record)}
+    except (KeyError, TypeError, ValueError):
+        return record
+    for item in record.get("early_warning_indicators") or []:
+        row = fresh.get(item.get("id"))
+        if row and all(row[key] == item.get(key) for key in ("current", "previous", "status", "trend")):
+            item["workout"] = row["workout"]
+    return record
