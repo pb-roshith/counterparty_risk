@@ -180,10 +180,12 @@ class Neo4jGraphRepository:
             "MATCH (n:CanonicalEntity {canonical_entity_id: $id}) "
             "SET n.manufactured_graph_data = $graph_data, "
             "n.manufactured_relationships = $relationships, "
-            "n.manufactured_contagion_paths = $contagion_paths",
+            "n.manufactured_contagion_paths = $contagion_paths, "
+            "n.manufactured_discovery = $discovery",
             id=entity_id, graph_data=json.dumps(record.get("graph_data", {})),
             relationships=json.dumps(record.get("relationships", [])),
-            contagion_paths=json.dumps(record.get("contagion_paths", [])))
+            contagion_paths=json.dumps(record.get("contagion_paths", [])),
+            discovery=json.dumps(record.get("discovery", {})))
 
     def manufactured_view(self, entity_id: str) -> dict:
         import json
@@ -191,16 +193,22 @@ class Neo4jGraphRepository:
             "MATCH (n:CanonicalEntity {canonical_entity_id: $id}) "
             "RETURN n.manufactured_graph_data AS graph_data, "
             "n.manufactured_relationships AS relationships, "
-            "n.manufactured_contagion_paths AS contagion_paths", id=entity_id)
+            "n.manufactured_contagion_paths AS contagion_paths, "
+            "n.manufactured_discovery AS discovery", id=entity_id)
         if not rows:
             return {}
-        return {key: json.loads(rows[0][key]) for key in ("graph_data", "relationships", "contagion_paths")
+        return {key: json.loads(rows[0][key]) for key in ("graph_data", "relationships", "contagion_paths", "discovery")
                 if rows[0][key] is not None}
 
     def upsert_relationship(self, relationship: Relationship) -> None:
         fields = {"relationship_code": relationship.relationship_code, "level_type": relationship.level_type,
                   "methodology_version": relationship.methodology_version,
                   "review_status": relationship.review_status, "payload": relationship.model_dump_json()}
+        if relationship.discovery:
+            # Keep how the edge was found queryable: the Senzing link it rests on and the rule that typed it.
+            fields.update({f"discovery_{key}": value for key, value in relationship.discovery.items()
+                           if key in {"method", "senzing_match_level", "senzing_match_key", "senzing_errule_code",
+                                      "rule_version", "rule_confidence"}})
         self.driver.execute_query("MATCH (a:CanonicalEntity {canonical_entity_id: $source}), (b:CanonicalEntity {canonical_entity_id: $target}) MERGE (a)-[r:CONNECTED {relationship_id: $id}]->(b) SET r += $fields", source=relationship.source_entity_id, target=relationship.target_entity_id, id=relationship.relationship_id, fields=fields)
 
     def upsert_evidence(self, evidence: Evidence) -> None:

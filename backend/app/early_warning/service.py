@@ -1,22 +1,27 @@
 from __future__ import annotations
 
+from app.configuration.decision_models import evaluate_turnover, run_model
 from app.configuration.formulas import weighted_score
 from app.configuration.registry import methodology
 
 
 def _severity(value: float, thresholds: list[float]) -> str:
-    low, medium, high = thresholds
-    return "LOW" if value < low else "MEDIUM" if value < medium else "HIGH" if value <= high else "CRITICAL"
+    return run_model("early-warning", operation="severity", value=value, thresholds=thresholds)
 
 
 def turnover_drop(previous_quarter: float, current_quarter: float) -> dict:
     if previous_quarter <= 0:
         raise ValueError("Previous quarter turnover must be positive")
-    change_percent = (current_quarter - previous_quarter) / previous_quarter * 100
-    decline = max(0, -change_percent)
-    severity = _severity(decline, methodology()["early_warning"]["turnover_decline_thresholds"])
-    return {"signal": "Account Turnover Drop", "change_percent": round(change_percent, 4),
-            "decline_percent": round(decline, 4), "severity": severity,
+    low, medium, high = methodology()["early_warning"]["turnover_decline_thresholds"]
+    # Preserve the existing float arithmetic at severity boundaries across the
+    # engine's decimal input and output conversions.
+    result = evaluate_turnover({
+        "previous_quarter": str(previous_quarter),
+        "current_quarter": str(current_quarter),
+        "thresholds": {"low": str(low), "medium": str(medium), "high": str(high)},
+    })
+    return {"signal": "Account Turnover Drop", "change_percent": round(float(result["change_percent"]), 4),
+            "decline_percent": round(float(result["decline_percent"]), 4), "severity": result["severity"],
             "formula": "(current_quarter - previous_quarter) / previous_quarter * 100"}
 
 
@@ -33,7 +38,8 @@ def sector_stress(industry_default_rate_score: float, rating_downgrades_score: f
 
 def evaluate(observations: dict[str, float], approved_thresholds: dict[str, float]) -> list[dict]:
     """Only configured signals are emitted; missing observations are not inferred."""
+    breached = set(run_model("early-warning", operation="breaches", observations=observations,
+                             thresholds=approved_thresholds))
     return [{"signal": key, "observed": observations[key], "threshold": threshold,
              "status": "BREACH", "provenance": "CALCULATED"}
-            for key, threshold in approved_thresholds.items()
-            if key in observations and observations[key] >= threshold]
+            for key, threshold in approved_thresholds.items() if key in breached]

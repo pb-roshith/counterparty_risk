@@ -1,0 +1,55 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "inputNode",
+      "name": "Inputs",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    },
+    {
+      "id": "calculate",
+      "type": "functionNode",
+      "name": "Early warning indicators",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "content": {
+        "source": "\nfunction calculate(input) {\n  switch (input.operation) {\n    case \"severity\": {\n      const [low, medium, high] = input.thresholds;\n      const value = input.value;\n      return value < low ? \"LOW\" : value < medium ? \"MEDIUM\" : value <= high ? \"HIGH\" : \"CRITICAL\";\n    }\n    case \"thresholds\": {\n      const { current, previous, threshold, lower_bad, buffer } = input;\n      const breached = lower_bad ? current <= threshold : current >= threshold;\n      const watch = lower_bad ? current <= threshold * (1 + buffer) : current >= threshold * (1 - buffer);\n      const trend = current < previous ? \"DOWN\" : current > previous ? \"UP\" : \"FLAT\";\n      const adverse = lower_bad ? current < previous : current > previous;\n      return { breached, watch, trend, adverse,\n        status: breached ? \"Breached\" : watch ? \"Watch\" : \"Within Threshold\",\n        risk_level: breached ? \"HIGH\" : watch ? \"MODERATE\" : \"LOW\" };\n    }\n    case \"measures\": {\n      const net_debt = Math.max(0, input.debt - input.cash);\n      return { net_debt, leverage: net_debt / Math.max(input.ebitda, 0.01),\n        covenant: input.covenant_headroom * 100, utilization: input.ead / Math.max(input.limit, 0.01) * 100 };\n    }\n    case \"breaches\":\n      return Object.entries(input.thresholds)\n        .filter(([key, threshold]) => Object.hasOwn(input.observations, key) && input.observations[key] >= threshold)\n        .map(([key]) => key);\n    default:\n      throw new Error(\"Unknown early warning calculation\");\n  }\n}\n\n// The Python adapter uses an encoded payload to keep binary floating-point precision.\nexport const handler = (input) => {\n  const encoded = typeof input.payload === \"string\";\n  const result = calculate(encoded ? JSON.parse(input.payload) : input);\n  return encoded ? { payload: JSON.stringify(result) } : { result };\n};"
+      }
+    },
+    {
+      "id": "output",
+      "type": "outputNode",
+      "name": "Result",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "input-calculate",
+      "type": "edge",
+      "sourceId": "input",
+      "targetId": "calculate"
+    },
+    {
+      "id": "calculate-output",
+      "type": "edge",
+      "sourceId": "calculate",
+      "targetId": "output"
+    }
+  ]
+}

@@ -152,6 +152,8 @@ export interface RelationshipTaxonomyEntry {
 export interface Relationship {
   relationshipId: string;
   keyAttributes?: Record<string, string>;
+  riskFactors?: Record<string, string>;
+  riskWorkout?: WorkoutStep;
   taxonomyId: string;
   level: RelationshipLevel;
   category: string;
@@ -162,6 +164,7 @@ export interface Relationship {
   definition: string;
   /** 0–1 relationship strength. */
   strength: number;
+  riskScore?: number;
   exposure?: Money | undefined;
   /** 0–1 dependency of A on B. */
   dependency: number;
@@ -423,6 +426,8 @@ export interface GraphNode {
   entityType: EntityType;
   nodeRole: string;
   riskLevel: RiskLevel;
+  sanctionsRecordId?: string | null;
+  addressVulnerabilityCount?: number | null;
   /** 0–1 materiality → node radius. */
   weight: number;
   level: RelationshipLevel;
@@ -439,7 +444,7 @@ export interface GraphEdge {
   to: string;
   type: string;
   riskLevel: RiskLevel;
-  strength: number;
+  riskScore?: number;
 }
 
 export interface RelationshipGraphData {

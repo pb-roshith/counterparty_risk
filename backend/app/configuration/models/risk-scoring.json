@@ -1,0 +1,55 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "inputNode",
+      "name": "Inputs",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    },
+    {
+      "id": "calculate",
+      "type": "functionNode",
+      "name": "Risk scoring formulas",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "content": {
+        "source": "function sum(values) {\n  let total = 0, correction = 0;\n  for (const value of values) {\n    const next = total + value;\n    correction += Math.abs(total) >= Math.abs(value)\n      ? (total - next) + value : (value - next) + total;\n    total = next;\n  }\n  return correction && Number.isFinite(correction) ? total + correction : total;\n}\n\nconst cap = (value) => Math.max(0, Math.min(100, value));\nconst product = (values) => values.reduce((total, value) => total * value, 1);\n\nfunction calculate(input) {\n  switch (input.operation) {\n    case \"scenario-severity\":\n      return sum(input.terms.map(([value, weight]) => value * weight));\n    case \"weighted\":\n      return sum(input.terms.map(([value, weight]) => value * weight));\n    case \"relationship-contribution\": {\n      const [relationship, stress, direction, confidence, exposure] = input.factors;\n      return cap(relationship * stress / 100 * direction * confidence * exposure);\n    }\n    case \"strongest-contributions\": {\n      const strongest = new Map();\n      for (const [index, dependency, contribution] of input.routes) {\n        if (!strongest.has(dependency) || contribution > strongest.get(dependency)[1]) {\n          strongest.set(dependency, [index, contribution]);\n        }\n      }\n      return [...strongest.values()].map(([index]) => index);\n    }\n    case \"network\":\n      return cap(100 * (1 - product(input.contributions.map((value) => 1 - cap(value) / 100))));\n    case \"parent-subsidiary\": {\n      const v = input.values;\n      const share = (numerator, denominator) => numerator / denominator * 100;\n      return {\n        \"Ownership and control\": Math.max(share(v.parent_shares, v.subsidiary_shares), share(v.parent_votes, v.total_votes)),\n        \"Subsidiary financial materiality\": 0.4 * share(v.subsidiary_revenue, v.group_revenue)\n          + 0.3 * share(v.subsidiary_assets, v.group_assets) + 0.3 * share(v.subsidiary_ebitda, v.group_ebitda),\n        \"Parent exposure and support\": share(sum([v.equity_investment, v.intercompany_loans,\n          v.intercompany_receivables, v.guarantees, v.undrawn_support, v.expected_recapitalization]), v.parent_adjusted_capital)\n      };\n    }\n    case \"rating\": {\n      const { value, floors, comparison } = input;\n      if (comparison === \"supply-depth\") return value > 5 ? 1 : value >= 4 ? 2 : value >= 3 ? 3 : value >= 2 ? 4 : 5;\n      if (comparison === \"ownership-complexity\") return value < 2 ? 1 : value < 4 ? 2 : value < 6 ? 3 : value <= 8 ? 4 : 5;\n      if (comparison === \"ascending\") {\n        if (input.last_strict && value === floors[floors.length - 1]) return 4;\n        return 1 + floors.filter((floor) => value >= floor).length;\n      }\n      const index = floors.findIndex((floor, index) => input.first_strict && index === 0 ? value > floor : value >= floor);\n      return index === -1 ? 5 : index + 1;\n    }\n    case \"path-confidence\":\n      return product(input.scores.map((score) => score / 100));\n    case \"path-transmission\":\n      return 100 * product(input.scores.map((score) => score / 100)) * input.stress / 100 * input.confidence;\n    case \"screening\": {\n      const address = input.count >= input.minimum ? input.address_points : 0;\n      const sanctions = input.sanctions_match ? input.sanctions_points : 0;\n      const evidence = input.evidence_score * input.evidence_weight;\n      const total = address + sanctions + evidence;\n      return { address, sanctions, evidence, total, score: Math.min(100, total) };\n    }\n    case \"components\":\n      return Object.fromEntries(Object.entries(input.groups).map(([key, values]) => [key, sum(values) / values.length]));\n    case \"systemic-importance\":\n      return 0.5 * input.exposure + 0.3 * input.sector + 0.2 * input.operational;\n    default:\n      throw new Error(\"Unknown risk calculation\");\n  }\n}\n\n// The Python adapter uses an encoded payload to keep binary floating-point precision.\nexport const handler = (input) => {\n  const encoded = typeof input.payload === \"string\";\n  const result = calculate(encoded ? JSON.parse(input.payload) : input);\n  return encoded ? { payload: JSON.stringify(result) } : { result };\n};"
+      }
+    },
+    {
+      "id": "output",
+      "type": "outputNode",
+      "name": "Result",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "input-calculate",
+      "type": "edge",
+      "sourceId": "input",
+      "targetId": "calculate"
+    },
+    {
+      "id": "calculate-output",
+      "type": "edge",
+      "sourceId": "calculate",
+      "targetId": "output"
+    }
+  ]
+}

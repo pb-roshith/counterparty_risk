@@ -1,0 +1,55 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "inputNode",
+      "name": "Inputs",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    },
+    {
+      "id": "calculate",
+      "type": "functionNode",
+      "name": "Manufactured financial inputs",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "content": {
+        "source": "\nfunction calculate(input) {\n  switch (input.operation) {\n    case \"scale\":\n      return input.value * input.factor;\n    case \"ead-upper-bound\":\n      return Math.min(input.maximum, input.sizing_debt);\n    case \"demo-profile\": {\n      const p = input.profile;\n      const ratio = (a, b) => b > 0 ? a / b : 0;\n      return {\n        collateral_market_value: p.collateral / (1 - input.haircut),\n        limit: p.limit ?? Math.max(p.ead * 1.5, 1),\n        interest_cover: Math.min(5, ratio(p.ebitda, p.debt * 0.10)),\n        covenant_headroom_percent: ratio(p.assets - p.liabilities, p.assets) * 30,\n        incident_rate: Math.min(100, p.operational_event_count * 20),\n        short_term_debt: p.debt * 0.35,\n        ownership_complexity: Math.min(100, p.relationship_count * 5),\n        open_case_index: Math.min(100, p.legal_event_count * 25)\n      };\n    }\n    case \"profile\": {\n      const { revenue, assets, liabilities, ead, debt, moderate, factors: f, leverage_floor } = input;\n      const ebitda = revenue * f.ebitda;\n      return {\n        cash: assets * f.cash,\n        ebitda: moderate ? Math.max(ebitda, debt / leverage_floor) : ebitda,\n        short_term_debt: (moderate ? debt : liabilities) * f.short_term_debt,\n        collateral_market_value: ead * f.collateral_market_value,\n        limit: ead * f.limit,\n        legal_claims: revenue * f.legal_claims\n      };\n    }\n    default:\n      throw new Error(\"Unknown manufactured-input calculation\");\n  }\n}\n\n// The Python adapter uses an encoded payload to keep binary floating-point precision.\nexport const handler = (input) => {\n  const encoded = typeof input.payload === \"string\";\n  const result = calculate(encoded ? JSON.parse(input.payload) : input);\n  return encoded ? { payload: JSON.stringify(result) } : { result };\n};"
+      }
+    },
+    {
+      "id": "output",
+      "type": "outputNode",
+      "name": "Result",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "input-calculate",
+      "type": "edge",
+      "sourceId": "input",
+      "targetId": "calculate"
+    },
+    {
+      "id": "calculate-output",
+      "type": "edge",
+      "sourceId": "calculate",
+      "targetId": "output"
+    }
+  ]
+}

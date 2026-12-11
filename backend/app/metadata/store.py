@@ -145,6 +145,21 @@ class ManufacturedOtherInfo(Base):
     actions: Mapped[list | None] = mapped_column(JSON)
 
 
+class ManufacturedSourceFact(Base):
+    """What source systems recorded about a pair of entities. Relationship types are never stored here."""
+    __tablename__ = "relationship_source_facts"
+    fact_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    entity_id: Mapped[str] = mapped_column(ForeignKey("counterparty_details.entity_id"), index=True)
+    item: Mapped[dict] = mapped_column(JSON)
+
+
+class ManufacturedDiscovery(Base):
+    """Outcome of Senzing relationship discovery and rule typing for one counterparty network."""
+    __tablename__ = "relationship_discovery"
+    entity_id: Mapped[str] = mapped_column(ForeignKey("counterparty_details.entity_id"), primary_key=True)
+    summary: Mapped[dict] = mapped_column(JSON)
+
+
 class WorkflowAction(Base):
     __tablename__ = "workflow_actions"
     action_id: Mapped[str] = mapped_column(String(100), primary_key=True)
@@ -165,7 +180,15 @@ class MetadataStore:
     def __init__(self, engine=None):
         self.engine = engine or database_engine()
         Base.metadata.create_all(self.engine)
+        self.drop_retired_columns()
         self.publish_reference()
+
+    def drop_retired_columns(self) -> None:
+        """Facts once carried an opaque link reference. Senzing now relates entities by their own attributes."""
+        from sqlalchemy import inspect, text
+        if "link_reference" in {column["name"] for column in inspect(self.engine).get_columns("relationship_source_facts")}:
+            with self.engine.begin() as connection:
+                connection.execute(text("ALTER TABLE relationship_source_facts DROP COLUMN link_reference"))
 
     def publish_reference(self):
         config = base_methodology()
@@ -230,6 +253,7 @@ class MetadataStore:
             for model in (ManufacturedExposure, ManufacturedExposureBreakdown, ManufacturedAssetsRecovery,
                           ManufacturedAsset, ManufacturedEarlyWarning, ManufacturedEarlyWarningIndicator,
                           ManufacturedContagion, ManufacturedRisk, ManufacturedOtherInfo,
+                          ManufacturedSourceFact, ManufacturedDiscovery,
                           RiskInputRecord, RiskRun, WorkflowAction, ManufacturedDetail):
                 session.execute(delete(model).where(model.entity_id.in_(entity_ids)))
             for row in session.scalars(select(ExposureRecord)).all():
@@ -260,6 +284,10 @@ class MetadataStore:
                     "category_model_version", "expected_credit_loss")}))
                 session.add(ManufacturedOtherInfo(entity_id=entity_id, evidence=record.get("evidence"),
                     actions=record.get("actions")))
+                session.add_all(ManufacturedSourceFact(fact_id=fact["fact_id"], entity_id=entity_id, item=fact)
+                                for fact in record.get("source_facts", []))
+                if record.get("discovery") is not None:
+                    session.add(ManufacturedDiscovery(entity_id=entity_id, summary=record["discovery"]))
                 session.add_all(ManufacturedAsset(asset_id=item["id"], entity_id=entity_id, item=item)
                                 for item in record.get("assets", []))
                 session.add_all(ManufacturedExposureBreakdown(entity_id=entity_id, item=item)
@@ -335,6 +363,18 @@ class MetadataStore:
                 for key in ("exposure_breakdown", "assets", "early_warning_indicators"):
                     record.setdefault(key, [])
             return list(records.values())
+
+    def manufactured_source_facts(self, entity_id: str) -> list[dict]:
+        """The source evidence recorded for one counterparty network, in generation order."""
+        with Session(self.engine) as session:
+            return [row.item for row in session.scalars(
+                select(ManufacturedSourceFact).where(ManufacturedSourceFact.entity_id == entity_id)
+                .order_by(ManufacturedSourceFact.fact_id))]
+
+    def manufactured_discovery(self, entity_id: str) -> dict | None:
+        with Session(self.engine) as session:
+            row = session.get(ManufacturedDiscovery, entity_id)
+            return row.summary if row else None
 
     def manufactured_index(self) -> list[dict]:
         with Session(self.engine) as session:

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from math import prod
 from datetime import date
 
+from app.configuration.decision_models import run_model
 from app.graph.repository import MemoryGraphRepository
 from app.scoring.engine import confidence_score, relationship_score
 
@@ -21,13 +21,15 @@ def transmission_paths(graph: MemoryGraphRepository, trigger_id: str, max_depth:
                 continue
             if any(not edge.parameter_ratings for edge in edges):
                 continue
-            confidence = prod(confidence_score(edge.source_quality, edge.data_freshness, edge.verification_status) / 100 for edge in edges)
+            confidence = run_model("risk-scoring", operation="path-confidence", scores=[
+                confidence_score(edge.source_quality, edge.data_freshness, edge.verification_status) for edge in edges
+            ])
             if confidence * 100 < confidence_threshold:
                 continue
             # Path strength compounds through each edge. Direct path reduces to
             # the methodology's Relationship Score × Stress × Confidence / 100.
-            strength = prod(relationship_score(edge)["score"] / 100 for edge in edges)
-            score = 100 * strength * trigger_stress / 100 * confidence
+            score = run_model("risk-scoring", operation="path-transmission", stress=trigger_stress,
+                              confidence=confidence, scores=[relationship_score(edge)["score"] for edge in edges])
             paths.append({**path, "target_entity_id": target, "transmission_score": round(score, 4),
                           "path_confidence": round(confidence * 100, 4)})
     return sorted(paths, key=lambda row: (-row["transmission_score"], row["target_entity_id"]))

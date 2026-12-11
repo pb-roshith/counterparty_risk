@@ -1,5 +1,5 @@
 import { entityLabel, relationships, sources } from "@/data/demo";
-import { confidenceLabel, formatMoney, formatPct } from "@/lib/risk";
+import { confidenceLabel, formatMoney, formatPct, formatRelationshipRisk } from "@/lib/risk";
 import type { DetailPayload } from "@/state/app-state";
 import type {
   Asset,
@@ -77,24 +77,35 @@ const relationshipEvidence = (rels: Relationship[], label: (id: string) => strin
     }] : [];
   });
 
-export const relationshipDetail = (rel: Relationship, label = entityLabel): DetailPayload => ({
+/** Evidence for both entities of a relationship: the relationship itself plus the ones that bring each endpoint into the graph. */
+const bothEntitiesEvidence = (rel: Relationship, register: Relationship[], label: (id: string) => string) => {
+  // Entity B's evidence is this relationship; Entity A's is the single relationship that brings it in.
+  const entityAOwn = register.find((r) => r.relationshipId !== rel.relationshipId && r.entityB === rel.entityA && r.level <= rel.level);
+  return relationshipEvidence(entityAOwn ? [entityAOwn, rel] : [rel], label);
+};
+
+export const relationshipDetail = (rel: Relationship, label = entityLabel, register: Relationship[] = [rel]): DetailPayload => ({
   kind: "RELATIONSHIP",
   title: `${label(rel.entityA)} → ${label(rel.entityB)}`,
   subtitle: rel.type,
   narrative: rel.definition,
-  reasons: [rel.riskRelevance],
+  score: rel.riskScore,
+  workout: rel.riskWorkout ? [rel.riskWorkout] : undefined,
   provenance: rel.provenance,
   lastUpdated: rel.lastRefreshed,
-  relationshipEvidence: relationshipEvidence([rel], label),
+  relationshipEvidence: bothEntitiesEvidence(rel, register, label),
+  senzingWhy: [rel.entityA, rel.entityB],
   rows: [
     { label: "Relationship ID", value: rel.relationshipId },
     { label: "Taxonomy ID", value: rel.taxonomyId },
     { label: "Level", value: rel.level.replace("_", " ") },
     { label: "Category", value: rel.category },
-    { label: "Strength", value: formatPct(rel.strength) },
+    { label: "Risk score", value: formatRelationshipRisk(rel.riskScore) },
+    ...(rel.riskFactors?.["OpenSanctions record IDs"] && rel.riskFactors["OpenSanctions record IDs"] !== "None"
+      ? [{ label: "OpenSanctions record IDs", value: rel.riskFactors["OpenSanctions record IDs"] }]
+      : []),
     { label: "Dependency", value: formatPct(rel.dependency) },
     { label: "Exposure", value: formatMoney(rel.exposure) },
-    { label: "Confidence", value: confidenceLabel[rel.confidence] },
     {
       label: "Source",
       value: rel.sourceIds.map((id) => sources.find((s) => s.id === id)?.name ?? id).join(", "),
@@ -109,32 +120,52 @@ export const relationshipDetail = (rel: Relationship, label = entityLabel): Deta
 
 export const edgeDetail = (edge: GraphEdge, register = relationships, label = entityLabel): DetailPayload => {
   const rel = register.find((r) => r.relationshipId === edge.relationshipId);
-  if (rel) return { ...relationshipDetail(rel, label), riskLevel: edge.riskLevel };
+  if (rel) return { ...relationshipDetail(rel, label, register), riskLevel: edge.riskLevel };
   return {
     kind: "RELATIONSHIP",
     title: edge.type,
     riskLevel: edge.riskLevel,
-    rows: [{ label: "Relationship ID", value: edge.relationshipId }],
+    score: edge.riskScore,
+    reasons: [edge.riskScore == null
+      ? "No risk score is available for this relationship."
+      : "Scoring factors are unavailable for this relationship."],
+    rows: [
+      { label: "Relationship ID", value: edge.relationshipId },
+      { label: "Risk score", value: formatRelationshipRisk(edge.riskScore) },
+    ],
   };
 };
 
-export const nodeDetail = (node: GraphNode, register = relationships, label = entityLabel): DetailPayload => {
+export const nodeDetail = (
+  node: GraphNode,
+  register = relationships,
+  label = entityLabel,
+  { showExposure = true } = {},
+): DetailPayload => {
   const rels = register.filter((r) => r.entityA === node.id || r.entityB === node.id);
+  // A node's own evidence is the relationship that brings it into the graph, which has its level. The
+  // relationships it has with the entities beyond it are those entities' evidence, not its own.
+  const ownRels = rels.filter((rel) => rel.level === node.level);
+  const sanctionsReasons = node.sanctionsRecordId
+    ? [`${node.label} is listed in the bundled OpenSanctions dataset (record ${node.sanctionsRecordId}).`]
+    : [];
+  const addressReasons = node.addressVulnerabilityCount
+    ? [`${node.label} uses an address shared by ${node.addressVulnerabilityCount} distinct entities.`]
+    : [];
   return {
     kind: "ENTITY",
     title: node.label,
     subtitle: `${node.nodeRole} · ${node.entityType.toLowerCase()}`,
     riskLevel: node.riskLevel,
-    relationshipEvidence: relationshipEvidence(rels, label),
+    relationshipEvidence: relationshipEvidence(ownRels.length ? ownRels : rels, label),
     narrative: `${node.label} is connected to the counterparty through ${rels.length} mapped relationship(s) in the taxonomy.`,
-    reasons: [...new Set(rels.map((r) => `${r.type} — ${r.definition}`))].slice(0, 4),
+    reasons: [...sanctionsReasons, ...addressReasons],
     provenance: "DEMO",
     rows: [
       { label: "Entity ID", value: node.id },
       { label: "Entity type", value: node.entityType },
       { label: "Relationship level", value: node.level.replace("_", " ") },
-      { label: "Materiality", value: formatPct(node.weight) },
-      { label: "Exposure", value: formatMoney(node.exposure) },
+      ...(showExposure ? [{ label: "Exposure", value: formatMoney(node.exposure) }] : []),
       { label: "Relationships", value: String(rels.length) },
     ],
     actions: [

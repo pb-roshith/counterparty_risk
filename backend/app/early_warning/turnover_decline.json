@@ -1,0 +1,60 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "turnover-input",
+      "type": "inputNode",
+      "name": "Quarterly turnover",
+      "position": { "x": 0, "y": 0 },
+      "content": { "schema": "" }
+    },
+    {
+      "id": "turnover-calculation",
+      "type": "functionNode",
+      "name": "Calculate turnover decline",
+      "position": { "x": 300, "y": 0 },
+      "content": {
+        "source": "export const handler = ({ current_quarter, previous_quarter, thresholds }) => {\n  const current = Number(current_quarter);\n  const previous = Number(previous_quarter);\n  const changePercent = (current - previous) / previous * 100;\n  const declinePercent = Math.max(0, -changePercent);\n\n  return {\n    change_percent: changePercent.toString(),\n    decline_percent: declinePercent.toString(),\n    below_low: declinePercent < Number(thresholds.low),\n    below_medium: declinePercent < Number(thresholds.medium),\n    at_or_below_high: declinePercent <= Number(thresholds.high)\n  };\n};"
+      }
+    },
+    {
+      "id": "turnover-severity",
+      "type": "decisionTableNode",
+      "name": "Classify decline severity",
+      "position": { "x": 600, "y": 0 },
+      "content": {
+        "hitPolicy": "first",
+        "passThrough": false,
+        "executionMode": "single",
+        "inputs": [
+          { "id": "below-low", "name": "Below low threshold", "field": "below_low" },
+          { "id": "below-medium", "name": "Below medium threshold", "field": "below_medium" },
+          { "id": "at-or-below-high", "name": "At or below high threshold", "field": "at_or_below_high" }
+        ],
+        "outputs": [
+          { "id": "severity", "name": "Severity", "field": "severity" },
+          { "id": "change", "name": "Change (%)", "field": "change_percent" },
+          { "id": "decline", "name": "Decline (%)", "field": "decline_percent" }
+        ],
+        "rules": [
+          { "_id": "low", "below-low": "true", "severity": "\"LOW\"", "change": "change_percent", "decline": "decline_percent" },
+          { "_id": "medium", "below-medium": "true", "severity": "\"MEDIUM\"", "change": "change_percent", "decline": "decline_percent" },
+          { "_id": "high", "at-or-below-high": "true", "severity": "\"HIGH\"", "change": "change_percent", "decline": "decline_percent" },
+          { "_id": "critical", "severity": "\"CRITICAL\"", "change": "change_percent", "decline": "decline_percent" }
+        ]
+      }
+    },
+    {
+      "id": "turnover-output",
+      "type": "outputNode",
+      "name": "Turnover early warning",
+      "position": { "x": 900, "y": 0 },
+      "content": { "schema": "" }
+    }
+  ],
+  "edges": [
+    { "id": "input-to-calculation", "type": "edge", "sourceId": "turnover-input", "targetId": "turnover-calculation" },
+    { "id": "calculation-to-severity", "type": "edge", "sourceId": "turnover-calculation", "targetId": "turnover-severity" },
+    { "id": "severity-to-output", "type": "edge", "sourceId": "turnover-severity", "targetId": "turnover-output" }
+  ]
+}

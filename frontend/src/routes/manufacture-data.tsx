@@ -36,7 +36,7 @@ export function ManufactureDataPage() {
 
   return <div className="space-y-5">
     <PageHeader eyebrow="Synthetic data" title="Manufacture Data"
-      description="Generate fictional counterparty records for development and testing. Records persist in PostgreSQL."
+      description="Generate synthetic counterparties for testing. Half of each batch, rounded down, includes Level 1 and Level 2 entities from the bundled OpenSanctions snapshot."
       actions={<DemoBadge />} />
     <Section title="Generate counterparties" description="Each synthetic record includes company identity, financials, exposure, recovery and 15 formula-calculated risk categories.">
       <form onSubmit={(event) => void generate(event)} className="flex flex-wrap items-end gap-3 p-4">

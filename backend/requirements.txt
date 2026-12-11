@@ -10,3 +10,4 @@ mistralai>=2,<4
 openpyxl>=3.1,<4
 python-dotenv>=1,<2
 senzing-core>=1.0.3,<2
+zen-engine>=2.1.8,<3

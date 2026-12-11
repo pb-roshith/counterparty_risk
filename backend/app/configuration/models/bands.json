@@ -1,0 +1,98 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "inputNode",
+      "name": "Score and band table",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    },
+    {
+      "id": "lookup",
+      "type": "decisionTableNode",
+      "name": "Highest band reached",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "content": {
+        "hitPolicy": "first",
+        "passThrough": false,
+        "executionMode": "single",
+        "inputs": [
+          {
+            "id": "score",
+            "name": "Score",
+            "field": "score"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "value",
+            "name": "Band label or factor",
+            "field": "value"
+          }
+        ],
+        "rules": [
+          {
+            "_id": "band-4",
+            "score": ">= bands[4][0]",
+            "value": "bands[4][1]"
+          },
+          {
+            "_id": "band-3",
+            "score": ">= bands[3][0]",
+            "value": "bands[3][1]"
+          },
+          {
+            "_id": "band-2",
+            "score": ">= bands[2][0]",
+            "value": "bands[2][1]"
+          },
+          {
+            "_id": "band-1",
+            "score": ">= bands[1][0]",
+            "value": "bands[1][1]"
+          },
+          {
+            "_id": "band-0",
+            "score": ">= bands[0][0]",
+            "value": "bands[0][1]"
+          }
+        ]
+      }
+    },
+    {
+      "id": "output",
+      "type": "outputNode",
+      "name": "Result",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "input-lookup",
+      "type": "edge",
+      "sourceId": "input",
+      "targetId": "lookup"
+    },
+    {
+      "id": "lookup-output",
+      "type": "edge",
+      "sourceId": "lookup",
+      "targetId": "output"
+    }
+  ]
+}

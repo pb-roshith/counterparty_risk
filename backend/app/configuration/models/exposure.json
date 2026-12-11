@@ -1,0 +1,55 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "inputNode",
+      "name": "Inputs",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    },
+    {
+      "id": "calculate",
+      "type": "functionNode",
+      "name": "Exposure and recovery formulas",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "content": {
+        "source": "function sum(values) {\n  let total = 0, correction = 0;\n  for (const value of values) {\n    const next = total + value;\n    correction += Math.abs(total) >= Math.abs(value)\n      ? (total - next) + value : (value - next) + total;\n    total = next;\n  }\n  return correction && Number.isFinite(correction) ? total + correction : total;\n}\n\nfunction calculate(input) {\n  switch (input.operation) {\n    case \"facility\":\n      return input.funded ? input.outstanding : input.ccf === null ? null : input.outstanding + input.undrawn * input.ccf;\n    case \"utilization\":\n      return input.outstanding / input.limit * 100;\n    case \"loss\":\n      return input.ead * input.pd * input.lgd;\n    case \"aggregate\": {\n      const ead = sum(input.exposures.map((row) => row.ead));\n      const ecl = input.exposures.some((row) => row.pd === null || row.lgd === null)\n        ? null : sum(input.exposures.map((row) => row.ead * row.pd * row.lgd));\n      return { ead, ecl };\n    }\n    case \"eligible-collateral\":\n      return input.market_value * (1 - input.haircut);\n    case \"recovery\": {\n      const eligible_collateral = input.market_value * (1 - input.haircut);\n      const unsecured = Math.max(0, input.ead - eligible_collateral);\n      const estimated_recovery = Math.min(input.ead, eligible_collateral + unsecured * (1 - input.lgd));\n      return { eligible_collateral, estimated_recovery };\n    }\n    case \"recovery-percent\":\n      return input.ead > 0 ? input.recovery / input.ead * 100 : 0;\n    case \"net\":\n      return Math.max(0, input.ead - input.collateral);\n    default:\n      throw new Error(\"Unknown exposure calculation\");\n  }\n}\n\n// The Python adapter uses an encoded payload to keep binary floating-point precision.\nexport const handler = (input) => {\n  const encoded = typeof input.payload === \"string\";\n  const result = calculate(encoded ? JSON.parse(input.payload) : input);\n  return encoded ? { payload: JSON.stringify(result) } : { result };\n};"
+      }
+    },
+    {
+      "id": "output",
+      "type": "outputNode",
+      "name": "Result",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "input-calculate",
+      "type": "edge",
+      "sourceId": "input",
+      "targetId": "calculate"
+    },
+    {
+      "id": "calculate-output",
+      "type": "edge",
+      "sourceId": "calculate",
+      "targetId": "output"
+    }
+  ]
+}

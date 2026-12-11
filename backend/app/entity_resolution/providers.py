@@ -6,6 +6,7 @@ from hashlib import sha256
 from typing import Any
 
 from app.manufacture_data.organization import DATA_SOURCE
+from app.manufacture_data.sanctions import DATA_SOURCE as SANCTIONS_DATA_SOURCE
 from app.models import SourceRecord
 
 
@@ -114,6 +115,16 @@ class SenzingEntityResolutionProvider(EntityResolutionProvider):
         result = json.loads(self.engine.get_entity_by_record_id(DATA_SOURCE, record_id))
         return str(result["RESOLVED_ENTITY"]["ENTITY_ID"])
 
+    def load_sanctions_dataset(self, records: tuple[dict, ...]) -> None:
+        from senzing import SzNotFoundError
+
+        for payload in records:
+            record_id = payload["RECORD_ID"]
+            try:
+                self.engine.get_record(SANCTIONS_DATA_SOURCE, record_id)
+            except SzNotFoundError:
+                self.engine.add_record(SANCTIONS_DATA_SOURCE, record_id, json.dumps(payload))
+
     def search_organizations(self, attributes: dict[str, str]) -> list[dict]:
         from senzing import SzEngineFlags
 
@@ -138,35 +149,62 @@ class SenzingEntityResolutionProvider(EntityResolutionProvider):
     def manufactured_organization_record(self, record_id: str) -> dict:
         return json.loads(self.engine.get_record(DATA_SOURCE, record_id))["JSON_DATA"]
 
-    def manufactured_network(self, record_id: str, depth: int) -> tuple[set[str], set[frozenset[str]]]:
+    def manufactured_links(self, record_id: str, depth: int) -> list[dict]:
+        """Record pairs Senzing relates around a manufactured record, at any match level.
+
+        Pairs come from the entity network (possible matches and possible relations) and from records
+        Senzing merged into one entity. Each pair carries the match level and key that explain it.
+        """
+        from itertools import combinations
         from senzing import SzEngineFlags
 
-        flags = SzEngineFlags.SZ_FIND_NETWORK_DEFAULT_FLAGS | SzEngineFlags.SZ_ENTITY_INCLUDE_RECORD_DATA
+        flags = (SzEngineFlags.SZ_FIND_NETWORK_DEFAULT_FLAGS | SzEngineFlags.SZ_ENTITY_INCLUDE_RECORD_DATA
+                 | SzEngineFlags.SZ_ENTITY_INCLUDE_RECORD_MATCHING_INFO)
         result = json.loads(self.engine.find_network_by_record_id([(DATA_SOURCE, record_id)], depth, depth, 500, flags))
-        records = {
-            item["RESOLVED_ENTITY"]["ENTITY_ID"]: {
-                record["RECORD_ID"] for record in item["RESOLVED_ENTITY"].get("RECORDS", [])
+        root_id = record_id[5:25] if record_id.startswith("LINK-MFG-") else record_id
+        records: dict[int, list[dict]] = {
+            item["RESOLVED_ENTITY"]["ENTITY_ID"]: [
+                record for record in item["RESOLVED_ENTITY"].get("RECORDS", [])
                 if record["DATA_SOURCE"] == DATA_SOURCE
-            }
+                and (record["RECORD_ID"] == root_id or record["RECORD_ID"].startswith(f"LINK-{root_id}"))
+            ]
             for item in result["ENTITIES"]
         }
-        root_id = record_id[5:25] if record_id.startswith("LINK-MFG-") else record_id
-        for ids in records.values():
-            ids.intersection_update({key for key in ids if key == root_id or key.startswith(f"LINK-{root_id}")})
-        links = {
-            frozenset((left, right))
-            for link in result["ENTITY_NETWORK_LINKS"] if link.get("IS_DISCLOSED") and not link.get("IS_AMBIGUOUS")
-            for left in records.get(link["MIN_ENTITY_ID"], ())
-            for right in records.get(link["MAX_ENTITY_ID"], ())
-        }
-        reached = {record_id}
-        frontier = reached
-        for _ in range(depth):
-            frontier = set().union(*(link for link in links if link & frontier)) - reached
-            if not frontier:
-                break
-            reached |= frontier
-        return reached, {link for link in links if link <= reached}
+        links = []
+        for members in records.values():
+            joined = next((record for record in members if record.get("MATCH_KEY")), {})
+            for left, right in combinations(members, 2):
+                links.append({"a": left["RECORD_ID"], "b": right["RECORD_ID"], "match_level": "RESOLVED",
+                              "match_key": joined.get("MATCH_KEY") or "+SAME_ENTITY",
+                              "errule_code": joined.get("ERRULE_CODE") or "RESOLVED"})
+        for link in result["ENTITY_NETWORK_LINKS"]:
+            if link.get("IS_AMBIGUOUS"):
+                continue
+            for left in records.get(link["MIN_ENTITY_ID"], ()):
+                for right in records.get(link["MAX_ENTITY_ID"], ()):
+                    links.append({"a": left["RECORD_ID"], "b": right["RECORD_ID"],
+                                  "match_level": link["MATCH_LEVEL_CODE"], "match_key": link["MATCH_KEY"],
+                                  "errule_code": link["ERRULE_CODE"]})
+        return links
+
+    def _entity_id_of(self, record_id: str) -> int:
+        return json.loads(self.engine.get_entity_by_record_id(DATA_SOURCE, record_id))["RESOLVED_ENTITY"]["ENTITY_ID"]
+
+    @staticmethod
+    def _scores(match_info: dict) -> list[dict]:
+        return [{"feature": feature, "score": item.get("SCORE"), "inbound": item.get("INBOUND_FEATURE_DESC"),
+                 "candidate": item.get("CANDIDATE_FEATURE_DESC"), "behavior": item.get("SCORE_BEHAVIOR")}
+                for feature, items in match_info.get("FEATURE_SCORES", {}).items() for item in items]
+
+    def why_entities(self, record_a: str, record_b: str) -> dict:
+        """Senzing's explanation of why two manufactured entities are, or are not, related."""
+        result = json.loads(self.engine.why_entities(self._entity_id_of(record_a), self._entity_id_of(record_b)))
+        results = result.get("WHY_RESULTS") or []
+        if not results:
+            raise KeyError("Senzing returned no why result for these entities")
+        info = results[0].get("MATCH_INFO", {})
+        return {"why_key": info.get("WHY_KEY"), "rule_code": info.get("WHY_ERRULE_CODE"),
+                "match_level": info.get("MATCH_LEVEL_CODE"), "feature_scores": self._scores(info)}
 
     def delete_manufactured_organization(self, record_id: str) -> None:
         from senzing import SzNotFoundError

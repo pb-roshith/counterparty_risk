@@ -152,8 +152,8 @@ export function VariablesPanel({ catalog, draft, search, onChange, busy, onSave 
             <span>Relationship and formula inputs</span>
             <span className="text-muted-foreground">{inputRows.length}</span>
           </h3>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+          <div>
+            <table className="w-full table-fixed text-left text-xs [overflow-wrap:anywhere]">
               <thead className="text-muted-foreground">
                 <tr>
                   <th className="px-4 py-2 font-medium">Variable</th>
@@ -181,8 +181,8 @@ export function VariablesPanel({ catalog, draft, search, onChange, busy, onSave 
             <span>{title}</span>
             <span className="text-muted-foreground">{rows.length}</span>
           </h3>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+          <div>
+            <table className="w-full table-fixed text-left text-xs [overflow-wrap:anywhere]">
               <thead className="text-muted-foreground">
                 <tr>
                   <th className="px-4 py-2 font-medium">Variable</th>

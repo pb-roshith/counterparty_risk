@@ -24,6 +24,18 @@ The **Manufacture Data** page generates 1–1000 synthetic counterparties per re
 
 To use Senzing v4, install/configure its licensed Python SDK and resources, set `SENZING_PROVIDER=senzing`, and provide `SENZING_ENGINE_CONFIGURATION_JSON`. The adapter uses the [documented v4 Python factory and engine methods](https://senzing.com/docs/python/4/3calls/). Its raw match evidence is separate from the platform confidence score. Mistral is optional; set `MISTRAL_API_KEY` for grounded summaries through the [chat completions API](https://docs.mistral.ai/api). Prompts pass through field redaction and ungrounded numerical output is rejected.
 
+## Relationship discovery
+
+Manufactured counterparties no longer tell Senzing which entities are related. The flow is:
+
+1. `plan_counterparties` generates entities plus neutral **source facts** (parties and their roles, the workbook's evidence attributes, measures). A fact carries no relationship code or type. Facts are stored in the PostgreSQL table `relationship_source_facts`.
+2. Each entity is loaded into Senzing with all the attributes it has: name, address, phone, email, website, LinkedIn, registration number, country tax ID (GSTIN, UEN, VAT or TRN), LEI, DUNS and account. Entities that are related hold some attributes in common, as in real source data: a facility, policy, vendor, project or payment account ID where the evidence has one, or a dedicated office and phone line otherwise. A branch shares its head office's registration, identifiers and contacts. Each pair holds its own value, because Senzing links a value reliably only when about five records or fewer hold it. Nothing tells Senzing which entities are related or how: there are no `REL_ANCHOR` or `REL_POINTER` features and no pairing code.
+3. `SenzingEntityResolutionProvider.manufactured_links` calls `find_network_by_record_id` and returns every related record pair at any match level (`RESOLVED`, `POSSIBLY_SAME`, `POSSIBLY_RELATED`) with its match key.
+4. `app/relationship_discovery/rules.py` types each Senzing-confirmed pair from the fact's evidence fields, party roles and value checks (for example ownership above 50% for `L1-01`). Direction comes from the workbook's Entity A and Entity B roles. A fact Senzing did not relate is not turned into a relationship. A Senzing link with no fact becomes an ancillary cluster (`A-01` shared address, `A-03` phone and so on) kept in the discovery summary, not an edge.
+5. The typed edges go to Neo4j with `discovery_*` properties (Senzing match level and key, rule version, rule confidence). The summary is stored in `relationship_discovery` (PostgreSQL) and on the root node in Neo4j.
+
+`/api/counterparties/{id}/relationships` follows graph edges that Senzing also relates. The Senzing evaluation license caps ingested records at 500. The sanctions snapshot uses 137, and each counterparty needs about 100 to 120 records.
+
 ## Methodology
 
 `app/configuration/methodology_v1.json` contains all 25 scored Level 1 and Level 2 relationship definitions, with the exact parameter names, weights, formula text, and rating thresholds extracted from the DOCX. `taxonomy_v0_1.json` contains all 45 workbook relationship entries and the source catalogue. The published version is validated and immutable in metadata storage. Recreate the reference files with:
@@ -48,6 +60,27 @@ The insights endpoint returns group EAD, product EAD and share, indirect EAD, an
 - `/api/risk-copilot/ask`: Risk Copilot uses a Mistral beta Agent with read-only function tools for each PostgreSQL section and Neo4j graph retrieval. Set `MISTRAL_API_KEY` to enable the agent; without it, a limited factual fallback uses the same tools. The response includes table or graph citations.
 - `/api/manufactured-counterparties`, `/api/manufactured-counterparties/generate`: persisted synthetic fixture listing and local generation.
 - `/api/demo/category-assessment`: formula-backed category cards for the original synthetic demo profiles.
+
+## GoRules decision models
+
+The backend uses `zen-engine` to run the JDM files in [app/configuration/models](app/configuration/models)
+and the [turnover model](app/early_warning/turnover_decline.json). The models cover category scores,
+weighted scores, risk bands, relationship scoring, contagion, exposure, recovery, early-warning
+indicators, and manufactured financial inputs. Formula parameters and source selections come from
+the active configuration. Saved custom formulas still use the platform's formula syntax and run
+through the custom-expression model after validation.
+
+Open a formula in **Formulas** and select **Download JDM** to inspect its model in the GoRules Editor.
+Shared models group related calculations in a Function node. To simulate exposure utilisation,
+run the exposure model with `{"operation":"utilization","outstanding":90,"limit":100}`.
+For turnover severity, use `{"previous_quarter":"100","current_quarter":"80","thresholds":{"low":"10","medium":"20","high":"35"}}`.
+Saved custom formulas have a separate download with their expression embedded. Provide named
+variables under `inputs` when simulating a custom formula.
+
+The backend uses an encoded JSON payload for the shared models to preserve binary floating-point
+values across the ZEN Engine interface. Use the Formulas screen to edit active parameters and
+expressions. Deploy JDM source changes with the backend. The scenario severity formula is available
+at `POST /api/calculate/scenario-severity` with the write key and three scores from 0 to 100.
 
 Run tests with `python -m unittest discover -s tests -v`.
 

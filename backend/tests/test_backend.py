@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -36,6 +36,20 @@ class MethodologyTests(unittest.TestCase):
         self.assertAlmostEqual(network_risk([20, 30]), 44)
         self.assertAlmostEqual(final_risk(60, 50, 40, 30)["score"], 51.5)
         self.assertEqual(confidence_score(80, 70, 90), 79)
+
+    def test_relationship_graph_formula_hierarchy(self):
+        from app.configuration.formulas import catalog
+
+        data = catalog()
+        section = next(section for section in data["sections"] if section["title"] == "Relationship graph scoring")
+        formulas = {formula["name"]: formula["expression"] for formula in section["formulas"]}
+        self.assertIn("0.60", formulas["Evidence points"])
+        self.assertIn("30", formulas["Sanctions points"])
+        self.assertIn("10", formulas["Shared address points"])
+        for name, expression in formulas.items():
+            for term, target in data["hierarchy"][name]["links"].items():
+                self.assertIn(term.lower(), expression.lower())
+                self.assertIn(target, data["hierarchy"])
 
     def test_parent_subsidiary_exact_measures_and_guard(self):
         values = {"parent_shares": 80, "subsidiary_shares": 100, "parent_votes": 60,
@@ -192,6 +206,154 @@ class ApiTests(unittest.TestCase):
         self.assertNotEqual(self.client.get("/api/counterparties/E-ABC/risk").status_code, 200)
         self.assertEqual(self.client.post("/api/graph/entities", json={}).status_code, 403)
 
+    def test_user_static_variables(self):
+        url = "/api/formulas/variables"
+        created = self.client.post(url, json={"name": "my_cap", "label": "My cap", "value": 42})
+        self.assertEqual(created.status_code, 200)
+        listed = [v for v in created.json()["variables"]["static"] if v.get("custom")]
+        self.assertEqual([(v["key"], v["value"], v["category"]) for v in listed], [("uservar.my_cap", 42, "Custom variables")])
+        self.assertEqual(self.client.post(url, json={"name": "my_cap", "label": "x", "value": 1}).status_code, 422)
+        self.assertEqual(self.client.post(url, json={"name": "Bad Name", "label": "x", "value": 1}).status_code, 422)
+        self.assertEqual(self.client.put(url + "/my_cap", json={"value": 7}).status_code, 200)
+        saved = self.client.put("/api/formulas", json={"values": {"expr.final": "min(my_cap, incident_rate)"}})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(self.client.delete(url + "/my_cap").status_code, 422)  # still used by the Overall risk formula
+        self.client.put("/api/formulas", json={"values": {"expr.final": ""}})
+        deleted = self.client.delete(url + "/my_cap")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertFalse([v for v in deleted.json()["variables"]["static"] if v.get("custom")])
+
+    def test_custom_expression_in_use_or_default(self):
+        def custom():
+            return next(c for c in self.client.get("/api/formulas").json()["custom"] if c["id"] == "final")
+        put = lambda values: self.client.put("/api/formulas", json={"values": values})
+        self.assertFalse(custom()["active"])
+        self.assertEqual(put({"mode.final": "custom"}).status_code, 422)  # nothing saved yet
+        # saved but not in use
+        self.assertEqual(put({"expr.final": "min(100, standalone)", "mode.final": "default"}).status_code, 200)
+        self.assertEqual((custom()["saved"], custom()["value"], custom()["active"]), ("min(100, standalone)", "", False))
+        # in use
+        self.assertEqual(put({"mode.final": "custom"}).status_code, 200)
+        self.assertEqual((custom()["value"], custom()["active"]), ("min(100, standalone)", True))
+        # back to the default; the text stays saved
+        self.assertEqual(put({"mode.final": "default"}).status_code, 200)
+        self.assertEqual((custom()["saved"], custom()["active"]), ("min(100, standalone)", False))
+        # saving an expression without a choice puts it in use, as before
+        self.assertEqual(put({"expr.final": "max(0, standalone)"}).status_code, 200)
+        self.assertTrue(custom()["active"])
+        self.assertEqual(self.client.post("/api/formulas/reset").status_code, 200)
+
+    def test_turnover_jdm_thresholds_and_download(self):
+        def evaluate(previous, current):
+            return self.client.post("/api/early-warning/turnover", headers={"X-API-Key": "test-key"},
+                                    json={"previous_quarter": previous, "current_quarter": current})
+
+        for previous, current, decline, severity in (
+            (100, 110, 0, "LOW"),
+            (1, 0.9, 10, "LOW"),  # The unrounded decline is just below 10.
+            (100, 90, 10, "MEDIUM"),
+            (100, 80, 20, "HIGH"),
+            (100, 65, 35, "HIGH"),
+            (100, 64, 36, "CRITICAL"),
+        ):
+            with self.subTest(previous=previous, current=current):
+                response = evaluate(previous, current)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["decline_percent"], decline)
+                self.assertEqual(response.json()["severity"], severity)
+        self.assertEqual(evaluate(0, 90).status_code, 422)
+
+        catalog = self.client.get("/api/formulas").json()
+        entry = next(item for section in catalog["sections"] for item in section["formulas"]
+                     if item["name"] == "Turnover decline severity")
+        download = self.client.get(f"/api/formulas/models/{entry['model']}.json")
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.headers["Content-Disposition"], 'attachment; filename="turnover-decline.json"')
+        self.assertIn("decisionTableNode", {node["type"] for node in download.json()["nodes"]})
+
+        try:
+            edited = self.client.put("/api/formulas", json={"values": {"turnover.low": 15}})
+            self.assertEqual(edited.status_code, 200)
+            self.assertEqual(evaluate(100, 90).json()["severity"], "LOW")
+        finally:
+            self.assertEqual(self.client.post("/api/formulas/reset").status_code, 200)
+        self.assertEqual(evaluate(100, 90).json()["severity"], "MEDIUM")
+
+    def test_scoring_jdm_download_and_custom_formula(self):
+        import zen
+        from app.scoring.engine import final_risk
+
+        catalog = self.client.get("/api/formulas").json()
+        entries = [item for section in catalog["sections"] for item in section["formulas"]]
+        models = {item["model"] for item in entries if "model" in item}
+        self.assertTrue({"category-scores", "early-warning", "exposure", "risk-scoring", "synthetic-inputs"} <= models)
+        for name in models:
+            response = self.client.get(f"/api/formulas/models/{name}.json")
+            self.assertEqual(response.status_code, 200)
+            zen.ZenEngine().create_decision(response.text).validate()
+        self.assertEqual(self.client.get("/api/formulas/models/missing.json").status_code, 404)
+
+        try:
+            saved = self.client.put("/api/formulas", json={"values": {"expr.final": "clip(standalone * 2 + -7 % 3)"}})
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(final_risk(10, 0, 0, 0)["score"], 22)
+            catalog = saved.json()
+            entry = next(item for section in catalog["sections"] for item in section["formulas"]
+                         if item["name"] == "Overall risk score")
+            download = self.client.get(f"/api/formulas/models/{entry['model']}.json")
+            self.assertEqual(download.status_code, 200)
+            model = zen.ZenEngine().create_decision(download.text)
+            self.assertEqual(model.evaluate({"inputs": {"standalone": 10}})["result"]["result"]["value"], 22)
+            invalid = self.client.put("/api/formulas", json={"values": {"expr.final": "standalone / 0"}})
+            self.assertEqual(invalid.status_code, 422)
+            self.assertEqual(final_risk(10, 0, 0, 0)["score"], 22)
+        finally:
+            self.assertEqual(self.client.post("/api/formulas/reset").status_code, 200)
+
+        scenario = self.client.post("/api/calculate/scenario-severity", headers={"X-API-Key": "test-key"},
+                                    json={"trigger_stress": 80, "connectivity": 80, "contagion": 80})
+        self.assertEqual(scenario.json(), {"score": 80})
+
+    def test_network_risk_custom_expression(self):
+        from app.scoring.engine import network_risk
+
+        catalog = self.client.get("/api/formulas").json()
+        custom = next(item for item in catalog["custom"] if item["id"] == "network")
+        self.assertEqual(custom["default"], "100 * (1 - survival)")
+        try:
+            saved = self.client.put("/api/formulas", json={"values": {"expr.network": "max(strongest, total / 2)"}})
+            self.assertEqual(saved.status_code, 200)
+            self.assertAlmostEqual(network_risk([20, 30]), 30)
+            self.assertAlmostEqual(network_risk([]), 0)
+            self.assertEqual(self.client.put("/api/formulas", json={"values": {"expr.network": "foo * 2"}}).status_code, 422)
+            self.assertAlmostEqual(network_risk([20, 30]), 30)
+        finally:
+            self.assertEqual(self.client.post("/api/formulas/reset").status_code, 200)
+        self.assertAlmostEqual(network_risk([20, 30]), 44)
+
+    def test_fixed_rule_custom_expressions(self):
+        from app.exposure.service import utilization
+        from app.manufacture_data.synthetic_model import estimate_recovery, net_exposure, systemic_importance
+        from app.scoring.engine import normalize_rating
+
+        categories = {"Exposure": {"score": 40}, "Sector": {"score": 50}, "Operational": {"score": 60}}
+        before = (normalize_rating(3), utilization(50, 200), net_exposure(100, 30), systemic_importance(categories), estimate_recovery(100, 80, .25, .5))
+        try:
+            values = {"expr.rule.normalise": "rating * 10", "expr.rule.utilisation": "outstanding / limit", "expr.rule.net_exposure": "ead - collateral * 2",
+                      "expr.rule.systemic": "max(exposure, sector, operational)", "expr.rule.eligible_collateral": "market_value / 2"}
+            self.assertEqual(self.client.put("/api/formulas", json={"values": values}).status_code, 200)
+            self.assertEqual(normalize_rating(3), 30)
+            self.assertAlmostEqual(utilization(50, 200), .25)
+            self.assertEqual(net_exposure(100, 30), 40)
+            self.assertEqual(systemic_importance(categories), 60)
+            self.assertEqual(estimate_recovery(100, 80, .25, .5)["eligible_collateral"], 40)
+            self.assertEqual(self.client.put("/api/formulas", json={"values": {"expr.rule.normalise": "rating *"}}).status_code, 422)
+            entry = next(item for section in self.client.get("/api/formulas").json()["sections"] for item in section["formulas"] if item["id"] == "rule:net exposure")
+            self.assertEqual(entry["expression"], "ead - collateral * 2")
+        finally:
+            self.assertEqual(self.client.post("/api/formulas/reset").status_code, 200)
+        self.assertEqual((normalize_rating(3), utilization(50, 200), net_exposure(100, 30), systemic_importance(categories), estimate_recovery(100, 80, .25, .5)), before)
+
     def test_edited_formulas_reach_stored_scores_and_reset(self):
         from app.main import load_manufactured_record
         batch_id, records = generate_counterparties(1)
@@ -235,8 +397,9 @@ class ApiTests(unittest.TestCase):
         risk = self.client.get(f"/api/counterparties/{record['company']['id']}/risk").json()
         self.assertEqual(risk["final_risk"]["weights"]["standalone"], .55)
         self.assertEqual(risk["final_risk"]["score"], record["risk"]["score"])
-        more = self.client.put("/api/formulas", json={"values": {
-            "text.var.ead": "Bank exposure", "band.level.moderate": 30, "band.final.moderate": 25}})
+        read_only = self.client.put("/api/formulas", json={"values": {"text.var.ead": "Bank exposure"}})
+        self.assertEqual(read_only.status_code, 422)
+        more = self.client.put("/api/formulas", json={"values": {"band.level.moderate": 30, "band.final.moderate": 25}})
         self.assertEqual(more.status_code, 200, more.text)
         self.assertEqual(self.client.get("/api/methodology").json()["final_bands"][1][0], 25)
         self.assertEqual(self.client.put("/api/formulas", json={"values": {"text.rating.L1-01.0": "nope"}}).status_code, 422)
@@ -258,8 +421,9 @@ class ApiTests(unittest.TestCase):
         services.metadata.save_manufactured_batch(batch_id, records)
         load_manufactured_record(services.graph, services.exposures, services.risk_inputs, records[0])
         entity_id = records[0]["entity"]["canonical_entity_id"]
-        response = self.client.post("/api/risk-copilot/ask", json={
-            "question": "Which entities are connected?", "entity_id": entity_id})
+        with patch("app.copilot.agent.ai_configured", return_value=False):
+            response = self.client.post("/api/risk-copilot/ask", json={
+                "question": "Which entities are connected?", "entity_id": entity_id})
         self.assertEqual(response.status_code, 200, response.text)
         answer = response.json()
         self.assertIn(records[0]["company"]["name"], answer["answer"])
@@ -269,74 +433,146 @@ class ApiTests(unittest.TestCase):
     def test_generate_with_neo4j_audits_request_count(self):
         from fastapi import Request
         from app.main import ManufactureRequest, Services, manufacture_counterparties
-        from app.entity_resolution.providers import SenzingEntityResolutionProvider
+        from fake_senzing import FakeSenzingEngine
         metadata = MagicMock()
         metadata.engine.dialect.name = "postgresql"
         neo4j = MagicMock()
-        engine = MagicMock()
-        engine.get_entity_by_record_id.return_value = '{"RESOLVED_ENTITY": {"ENTITY_ID": 123}}'
+        engine = FakeSenzingEngine()
         services = Services(MemoryGraphRepository(), neo4j, SenzingEntityResolutionProvider(engine), metadata, [], {})
         request = Request({"type": "http", "client": ("testclient", 1234)})
         result = manufacture_counterparties(ManufactureRequest(count=1), request, services)
         self.assertEqual(result["created_count"], 1)
         metadata.audit.assert_called_once_with("local-user", "manufacture_counterparties",
                                                result["batch_id"], {"count": 1})
-        self.assertGreater(neo4j.upsert_relationship.call_count, 15)
-        import json
         record = metadata.save_manufactured_batch.call_args.args[1][0]
-        payloads = {call.args[1]: json.loads(call.args[2]) for call in engine.add_record.call_args_list}
+        # Senzing is given attributes only: no relationship pointers, roles or types.
+        for payload in engine.payloads.values():
+            self.assertFalse([feature for feature in payload["FEATURES"]
+                              if any(key.startswith("REL_") or key == "RELATIONSHIP_TYPE" for key in feature)])
+        # No made-up pairing code. Each pair is related only because the two records hold the same attribute value.
+        self.assertNotIn("LINK_REFERENCE", json.dumps(list(engine.payloads.values())))
+        held = {record_id: {tuple(sorted(feature.items())) for feature in payload["FEATURES"]}
+                for record_id, payload in engine.payloads.items()}
+        for edge in [record["relationship"], *record["graph_relationships"]]:
+            self.assertTrue(held[edge["source_entity_id"]] & held[edge["target_entity_id"]] - {
+                (("RECORD_TYPE", "ORGANIZATION"),), (("RECORD_TYPE", "PERSON"),)})
+        # Every record carries its own identity attributes, not only a name.
+        for payload in engine.payloads.values():
+            kinds = {key for feature in payload["FEATURES"] for key in feature}
+            self.assertLessEqual({"ADDR_LINE1", "PHONE_NUMBER", "EMAIL_ADDRESS"}, kinds)
+        # Every edge Neo4j receives was found through Senzing and typed by the rules.
+        upserted = [call.args[0] for call in neo4j.upsert_relationship.call_args_list]
+        self.assertGreater(len(upserted), 15)
+        self.assertTrue(all(edge.discovery["method"] == "SENZING_RULES" and edge.discovery["senzing_match_key"]
+                            and edge.discovery["rule_confidence"] > 0 for edge in upserted))
+        self.assertEqual({edge.relationship_id for edge in upserted},
+                         {edge["relationship_id"] for edge in [record["relationship"], *record["graph_relationships"]]})
+        neo4j.save_manufactured_view.assert_called_once()
         node_ids = {node["id"] for node in record["graph_data"]["nodes"]}
-        self.assertEqual(set(payloads), node_ids | {record["related_entity"]["canonical_entity_id"]})
-        self.assertEqual(engine.add_record.call_count, len(payloads))
-        expected_edges = {
-            (edge["source_entity_id"], edge["target_entity_id"], edge["relationship_code"])
-            for edge in [record["relationship"], *record["graph_relationships"]]
-        }
-        self.assertEqual({
-            (source, feature["REL_POINTER_KEY"], feature["REL_POINTER_ROLE"])
-            for source, payload in payloads.items()
-            for feature in payload["FEATURES"] if "REL_POINTER_KEY" in feature
-        }, expected_edges)
+        self.assertLessEqual(node_ids, set(engine.payloads))
         for node in record["graph_data"]["nodes"]:
-            features = payloads[node["id"]]["FEATURES"]
-            self.assertEqual([feature["REL_ANCHOR_KEY"] for feature in features if "REL_ANCHOR_KEY" in feature],
-                             [node["id"]])
             expected_type = "PERSON" if node["entityType"] == "PERSON" else "ORGANIZATION"
-            self.assertEqual(features[0]["RECORD_TYPE"], expected_type)
-            self.assertEqual(services.graph.entities[node["id"]].senzing_entity_id, "123")
+            self.assertEqual(engine.payloads[node["id"]]["FEATURES"][0]["RECORD_TYPE"], expected_type)
+            self.assertEqual(services.graph.entities[node["id"]].senzing_entity_id, str(engine.entity_ids[node["id"]]))
 
-    def test_backfills_existing_manufactured_graph_entities_once(self):
-        from app.main import backfill_senzing_graph_entities, load_manufactured_record
-        from senzing import SzNotFoundError
+    def test_manufactured_relationship_screening(self):
+        from datetime import date
+        from unittest.mock import patch
+        from app.main import Services, graph_view_with_senzing, load_manufactured_record
+        from app.scoring.graph_risk import address_counts, relationship_screening
 
-        _, records = generate_counterparties(1)
+        _, records = generate_counterparties(2)
+        counts = address_counts(entity for record in records
+                                for entity in [record["entity"], record["related_entity"], *record["related_entities"]])
+        for index, record in enumerate(records):
+            entities = {entity["canonical_entity_id"]: entity
+                        for entity in [record["entity"], *record["related_entities"]]}
+            nodes = {node["id"]: node for node in record["graph_data"]["nodes"]}
+            self.assertEqual(
+                sorted(nodes[key]["level"] for key, entity in entities.items() if entity["sanctions_record_id"]),
+                ["LEVEL_1", "LEVEL_2"] if index == 0 else [],
+            )
+            scores = {edge["relationshipId"]: edge["riskScore"] for edge in record["graph_data"]["edges"]}
+            self.assertEqual(any(row["riskFactors"]["OpenSanctions record IDs"] != "None"
+                                 for row in record["relationships"]), index == 0)
+            self.assertTrue(any(row["riskFactors"]["Evidence contribution"] != "Evidence unavailable"
+                                for row in record["relationships"]))
+            for row in record["relationships"]:
+                score, factors, workout = relationship_screening(
+                    entities[row["entityA"]], entities[row["entityB"]], counts,
+                    row["taxonomyId"].removeprefix("TX-"), row["keyAttributes"],
+                    date.fromisoformat(row["lastRefreshed"]),
+                )
+                self.assertEqual(scores[row["relationshipId"]], score)
+                self.assertEqual(row["riskScore"], score)
+                self.assertEqual(row["riskFactors"], factors)
+                self.assertEqual(row["riskWorkout"], workout)
+
         record = records[0]
         graph = MemoryGraphRepository()
-        neo4j = MagicMock()
-        resolver = MagicMock()
-        stored = {}
-
-        def read_record(entity_id):
-            if entity_id not in stored:
-                raise SzNotFoundError("No record")
-            return stored[entity_id]
-
-        def save_record(payload):
-            stored[payload["RECORD_ID"]] = payload
-            return "456"
-
-        resolver.manufactured_organization_record.side_effect = read_record
-        resolver.save_manufactured_organization.side_effect = save_record
         load_manufactured_record(graph, [], {}, record)
-        root_id = record["company"]["id"]
-        expected_ids = set(graph.entities)
-        companies = {root_id: record["company"]}
-        backfill_senzing_graph_entities(graph, neo4j, resolver, companies)
-        backfill_senzing_graph_entities(graph, neo4j, resolver, companies)
-        self.assertEqual({call.args[0]["RECORD_ID"] for call in resolver.save_manufactured_organization.call_args_list},
-                         expected_ids)
-        self.assertEqual(neo4j.upsert_entity.call_count, len(expected_ids))
-        self.assertTrue(all(graph.entities[entity_id].senzing_entity_id == "456" for entity_id in expected_ids))
+        root = record["entity"]["canonical_entity_id"]
+        links = {frozenset((edge["from"], edge["to"])) for edge in record["graph_data"]["edges"]}
+        row = record["relationships"][0]
+        shared_address = {"ADDR_FULL": "1 Network Test Road"}
+        for key in (row["entityA"], row["entityB"]):
+            graph.entities[key].addresses = [shared_address]
+        for index in range(4):
+            graph.upsert_entity(CanonicalEntity(canonical_entity_id=f"OUTSIDE-{index}", legal_name=f"Occupant {index}",
+                                                addresses=[shared_address]))
+        row["riskScore"] = -1  # Emulate a stale score in the persisted view.
+        services = Services(graph, None, MagicMock(), MagicMock(), [], {})
+        with patch("app.main.manufactured_network", return_value=(set(graph.entities), links)):
+            view = graph_view_with_senzing(services, root, record)
+        rescored = next(item for item in view["relationships"] if item["relationshipId"] == row["relationshipId"])
+        edge = next(item for item in view["graph_data"]["edges"] if item["relationshipId"] == row["relationshipId"])
+        self.assertEqual(rescored["riskFactors"]["Shared address entity count"], "6")
+        self.assertEqual(rescored["riskFactors"]["Address vulnerability"], "Yes")
+        self.assertGreaterEqual(rescored["riskScore"], 10)
+        self.assertEqual(edge["riskScore"], rescored["riskScore"])
+        self.assertEqual(rescored["riskWorkout"]["result"], f"{edge['riskScore']:g} / 100")
+        sanctions_by_node = {node["id"]: node["sanctionsRecordId"] for node in view["graph_data"]["nodes"]}
+        self.assertIsNone(sanctions_by_node[root])
+        self.assertEqual({key: value for key, value in sanctions_by_node.items() if value},
+                         {key: entity.sanctions_record_id for key, entity in graph.entities.items()
+                          if entity.sanctions_record_id})
+
+        address = {"ADDR_FULL": "10 High St., London"}
+        occupants = [{"canonical_entity_id": str(index), "addresses": [address, address]}
+                     for index in range(6)]
+        occupants[1]["addresses"] = [{"ADDR_FULL": "10 high st london"}]
+        occupants[0]["senzing_entity_id"] = "1"
+        duplicate = {**occupants[0], "canonical_entity_id": "duplicate"}
+        attrs = {"purchase share": "25%"}
+        score, factors, _ = relationship_screening(
+            *occupants[:2], address_counts([*occupants[:3], duplicate]), "L2-01", attrs, date.today(),
+        )
+        self.assertEqual(score, 45)
+        self.assertEqual(factors["Shared address entity count"], "3")
+        self.assertEqual(factors["Address vulnerability"], "No")
+        score, factors, _ = relationship_screening(
+            *occupants[:2], address_counts(occupants), "L2-01", attrs, date.today(),
+        )
+        self.assertEqual(score, 55)
+        self.assertEqual(factors["Score calculation"], "10 address + 0 sanctions + 45 evidence")
+        self.assertEqual(relationship_screening(*occupants[:2], address_counts(occupants[:2]),
+                                                 "L2-01", {}, date.today())[0], 0)
+        listed = {**occupants[0], "sanctions_record_id": "example", "legal_name": "Listed entity"}
+        score, factors, _ = relationship_screening(
+            listed, occupants[1], address_counts(occupants[:2]), "L2-01", attrs, date.today(),
+        )
+        self.assertEqual(score, 75)
+        self.assertEqual(factors["Sanctioned entities"], "Listed entity")
+        self.assertEqual(factors["Score calculation"], "0 address + 30 sanctions + 45 evidence")
+        score, factors, workout = relationship_screening(
+            listed, occupants[1], address_counts(occupants), "L2-01", {"purchase share": "35%"}, date.today(),
+        )
+        self.assertEqual(score, 100)
+        self.assertEqual(factors["Score calculation"], "10 address + 30 sanctions + 60 evidence")
+        self.assertEqual(workout["work"], "60 + 30 + 10")
+        self.assertEqual(workout["result"], "100 / 100")
+        self.assertEqual([item["result"] for item in workout["children"]], ["60 points", "30 points", "10 points"])
+        self.assertEqual(workout["children"][0]["children"][0]["children"][0]["work"], "35%")
 
     def test_manufactured_records_are_complete_and_persisted(self):
         batch_id, records = generate_counterparties(3)
@@ -361,11 +597,15 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(set(record["category_scores"]), set(CATEGORIES))
             self.assertEqual(len(record["risks"]), 15)
             direct = [row for row in record["relationships"] if row["level"] == "LEVEL_1"]
-            self.assertGreaterEqual(len(direct), 15)
-            self.assertLessEqual(len(direct), 20)
+            self.assertGreaterEqual(len(direct), 10)
+            self.assertLessEqual(len(direct), 12)
             catalog = {f'TX-{item["ID"]}': item for item in taxonomy()["relationships"]
                        if item.get("Level") in {"Level 1", "Level 2"}}
-            self.assertEqual({row["taxonomyId"] for row in record["relationships"]}, set(catalog))
+            found = {row["taxonomyId"] for row in record["relationships"]}
+            # Ten direct entities cannot cover all 11 Level 1 types, so one optional type may be missing.
+            self.assertLessEqual(found, set(catalog))
+            self.assertGreaterEqual(len(found & {key for key in catalog if "L1-" in key}), 10)
+            self.assertEqual({key for key in catalog if "L2-" in key}, found & {key for key in catalog if "L2-" in key})
             self.assertEqual(len(record["graph_data"]["edges"]), len(record["relationships"]))
             graph_edges = {edge["relationship_id"]: edge for edge in record["graph_relationships"]}
             evidence_by_id = {item["evidence_id"]: item for item in record["evidence_records"]}

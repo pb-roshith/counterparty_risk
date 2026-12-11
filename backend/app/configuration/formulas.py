@@ -13,11 +13,12 @@ import hashlib
 from datetime import datetime, timezone
 import json
 import math
-import operator
 import os
 import re
 from functools import lru_cache
 from pathlib import Path
+
+from app.configuration.decision_models import model_json, model_revision, run_model
 
 ROOT = Path(__file__).parent
 _BASE = ROOT / "methodology_v1.json"
@@ -152,6 +153,7 @@ def definitions() -> dict[str, dict]:
                                   "label": f"Source for {item['label']}", "group": None}
     for key, (name, _terms) in _EXPRESSIONS.items():
         defs[f"expr.{key}"] = {"key": f"expr.{key}", "kind": "expression", "default": "", "label": f"{name} formula", "group": None}
+        defs[f"mode.{key}"] = {"key": f"mode.{key}", "kind": "mode", "default": "custom", "label": f"{name} expression in use", "group": None}
     for name, label in VARIABLES.items():
         defs[f"text.var.{name}"] = {"key": f"text.var.{name}", "kind": "text", "default": label, "label": name, "group": None}
     return defs
@@ -166,7 +168,32 @@ _EXPRESSIONS = {
     "contagion": ("Contagion score", ("exposure_concentration", "connectivity", "connected_stress")),
     "committee": ("Committee score", ("final", "contagion", "concentration", "event")),
     "sector": ("Sector stress score", ("industry_default_rate", "rating_downgrades", "market_indicators")),
+    # Not a weighted sum: the terms are aggregates of every dependency's contribution (see network_score).
+    "network": ("Network risk", ("survival", "strongest", "total", "count")),
+    # Survival is the product of (1 - contribution / 100) over every dependency; its expression can combine that product with the other aggregates.
+    "survival": ("Survival", ("product", "strongest", "total", "count")),
+    # One dependency's contribution to the network score; confidence_factor is the confidence score divided by 100.
+    "relationship_contribution": ("Relationship contribution", ("relationship_score", "connected_stress", "direction_factor", "confidence_factor", "exposure_factor")),
 }
+_SURVIVAL_DEFAULT = "product"
+_CONTRIBUTION_DEFAULT = "clip(relationship_score * connected_stress / 100 * direction_factor * confidence_factor * exposure_factor)"
+_NETWORK_DEFAULT = "100 * (1 - survival)"
+# Fixed rules the user can rewrite: id -> (rule name, the inputs it combines, built-in expression). Each rule is calculated at one place
+# in the code, which uses its own expression through rule_value when one is saved.
+_RULES = {
+    "rule.normalise": ("Normalise rating", ("rating",), "(rating - 1) / 4 * 100"),
+    "rule.utilisation": ("Utilisation", ("outstanding", "limit"), "outstanding / limit * 100"),
+    "rule.eligible_collateral": ("Eligible collateral", ("market_value", "haircut"), "market_value * (1 - haircut)"),
+    "rule.recovery": ("Estimated recovery", ("ead", "eligible_collateral", "lgd"), "min(ead, eligible_collateral + max(0, ead - eligible_collateral) * (1 - lgd))"),
+    "rule.net_exposure": ("Net exposure", ("ead", "collateral"), "max(0, ead - collateral)"),
+    "rule.systemic": ("Systemic importance", ("exposure", "sector", "operational"), "0.5 * exposure + 0.3 * sector + 0.2 * operational"),
+    "rule.standalone": ("Standalone component", ("credit", "default", "liquidity"), "(credit + default + liquidity) / 3"),
+    "rule.concentration": ("Concentration component", ("exposure", "supplier", "customer"), "(exposure + supplier + customer) / 3"),
+    "rule.event": ("Event component", ("operational", "legal"), "(operational + legal) / 2"),
+}
+_EXPRESSIONS.update({group: (name, terms) for group, (name, terms, _default) in _RULES.items()})
+_NETWORK_DETAILS = ("Expression over the relationship contributions: survival is the product of (1 − contribution ÷ 100) across dependencies, "
+                    "strongest the largest contribution, total their sum and count how many there are. The result is limited to 0–100.")
 
 
 # Category score formulas written over the counterparty's variables; ratio(a, b) is 0 when b is not positive.
@@ -255,11 +282,9 @@ def replaced_terms(prefix: str) -> list[tuple[str, str]]:
 
 # --- Custom expressions -----------------------------------------------------
 
-_FUNCTIONS = {"sqrt": math.sqrt, "abs": abs, "min": min, "max": max, "square": lambda x: x * x,
-              "clip": lambda x, low=0.0, high=100.0: min(high, max(low, x)),
-              "ratio": lambda a, b: a / b if b > 0 else 0.0, "log": math.log, "exp": math.exp, "pow": pow}
-_BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
-           ast.Pow: operator.pow, ast.Mod: operator.mod}
+_FUNCTION_ARITY = {"sqrt": (1, 1), "abs": (1, 1), "min": (2, None), "max": (2, None), "square": (1, 1),
+                   "clip": (1, 3), "ratio": (2, 2), "log": (1, 2), "exp": (1, 1), "pow": (2, 2)}
+_BINARY = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod)
 
 
 def expression_names() -> list[dict]:
@@ -270,6 +295,7 @@ def expression_names() -> list[dict]:
         if key == "final":
             continue
         names.append({"name": f"{key}_score".lower() if kind == "cat" else key.lower(), "id": row["id"], "label": row["label"], "group": row["group"]})
+    names += [{"name": name, "id": f"uservar:{name}", "label": item["label"], "group": "Custom variables"} for name, item in user_variables().items()]
     return names
 
 
@@ -279,6 +305,7 @@ def local_names(group: str) -> list[dict]:
              "group": "Inputs of this formula"} for term in _EXPRESSIONS[group][1]]
 
 
+@lru_cache(maxsize=256)
 def _compile(expression: str, group: str = "final") -> ast.Expression:
     try:
         tree = ast.parse(expression.strip().replace("^", "**"), mode="eval")
@@ -298,7 +325,10 @@ def _compile(expression: str, group: str = "final") -> ast.Expression:
         elif isinstance(node, ast.Name):
             if node.id not in known:
                 raise ValueError(f"Unknown name '{node.id}' in the formula")
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCTIONS and not node.keywords:
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCTION_ARITY and not node.keywords:
+            minimum, maximum = _FUNCTION_ARITY[node.func.id]
+            if len(node.args) < minimum or (maximum is not None and len(node.args) > maximum):
+                raise ValueError(f"Invalid number of arguments for {node.func.id}")
             for arg in node.args:
                 check(arg)
         else:
@@ -307,30 +337,42 @@ def _compile(expression: str, group: str = "final") -> ast.Expression:
     return tree
 
 
-def _eval(node: ast.AST, env: dict[str, float]) -> float:
+def _expression_data(node: ast.AST):
     if isinstance(node, ast.Expression):
-        return _eval(node.body, env)
+        return _expression_data(node.body)
     if isinstance(node, ast.BinOp):
-        return _BINARY[type(node.op)](_eval(node.left, env), _eval(node.right, env))
+        return [type(node.op).__name__, _expression_data(node.left), _expression_data(node.right)]
     if isinstance(node, ast.UnaryOp):
-        value = _eval(node.operand, env)
-        return -value if isinstance(node.op, ast.USub) else value
+        return [type(node.op).__name__, _expression_data(node.operand)]
     if isinstance(node, ast.Constant):
         return float(node.value)
     if isinstance(node, ast.Name):
-        return env[node.id]
-    return _FUNCTIONS[node.func.id](*[_eval(arg, env) for arg in node.args])
+        return node.id
+    return [node.func.id, *(_expression_data(arg) for arg in node.args)]
 
 
 def evaluate(expression: str, env: dict[str, float], group: str = "final") -> float:
     tree = _compile(expression, group)
     try:
-        result = _eval(tree, env)
-    except (ZeroDivisionError, OverflowError, ValueError) as error:
+        result = run_model("custom-expression", expression=_expression_data(tree), inputs=env)
+    except (OverflowError, ValueError) as error:
         raise ValueError(f"The formula cannot be calculated: {error}") from error
-    if isinstance(result, complex) or result != result or result in (math.inf, -math.inf):
-        raise ValueError("The formula does not produce a finite number")
-    return float(result)
+    if "error" in result:
+        raise ValueError(result["error"])
+    return float(result["value"])
+
+
+def custom_model_json(group: str) -> str:
+    if group not in _EXPRESSIONS or not (expression := custom_expression(group)):
+        raise KeyError(group)
+    graph = json.loads(model_json("custom-expression"))
+    node = next(node for node in graph["nodes"] if node["type"] == "functionNode")
+    node["name"] = _EXPRESSIONS[group][0]
+    data = json.dumps(_expression_data(_compile(expression, group)), allow_nan=False)
+    node["content"]["source"] = node["content"]["source"].replace(
+        "const savedExpression = null;", f"const savedExpression = {data};"
+    )
+    return json.dumps(graph, indent=2)
 
 
 def check_expression(expression: str, group: str = "final") -> None:
@@ -343,12 +385,19 @@ def expression_env(inputs: dict[str, float]) -> dict[str, float]:
     """Expression names bound to the current counterparty; unavailable names are 0."""
     current = _context.get() or {}
     env = {item["name"]: float(current.get(item["id"], 0.0)) for item in expression_names()}
+    env.update({name: item["value"] for name, item in user_variables().items()})
     env.update(inputs)
     return env
 
 
-def custom_expression(key: str) -> str:
+def saved_expression(key: str) -> str:
+    """The custom expression the user has saved for a formula, whether or not it is the one in use."""
     return str(values().get(f"expr.{key}", "")).strip()
+
+
+def custom_expression(key: str) -> str:
+    """The custom expression in use: the saved one, unless the user chose the default expression."""
+    return "" if values().get(f"mode.{key}", "custom") == "default" else saved_expression(key)
 
 
 def weighted_score(group: str, terms: dict[str, float], weights: dict[str, float]) -> float:
@@ -356,8 +405,34 @@ def weighted_score(group: str, terms: dict[str, float], weights: dict[str, float
     inputs = {term: resolve(f"{group}.{term}", value) for term, value in terms.items()}
     custom = custom_expression(group)
     if not custom:
-        return sum(inputs[term] * weights[term] for term in inputs)
+        return weighted_terms([(inputs[term], weights[term]) for term in inputs])
     return max(0.0, min(100.0, evaluate(custom, expression_env(inputs), group)))
+
+
+def network_score(contributions: list[float], default: float) -> float:
+    """Network risk: the built-in combination, or the user's own expression over the contributions when one is saved."""
+    product = math.prod(1 - value / 100 for value in contributions)
+    aggregates = {"strongest": max(contributions, default=0.0), "total": float(sum(contributions)), "count": float(len(contributions))}
+    # Survival is itself a rule the user can rewrite; the network expression then reads the rewritten value.
+    survival = rule_value("survival", product, 0, 1, product=product, **aggregates)
+    custom = custom_expression("network")
+    if not custom and not custom_expression("survival"):
+        return default
+    env = expression_env({"survival": survival, **aggregates})
+    return max(0.0, min(100.0, evaluate(custom or _NETWORK_DEFAULT, env, "network")))
+
+
+def rule_value(group: str, default: float, lower: float | None = None, upper: float | None = None, /, **inputs: float) -> float:
+    """A fixed rule's value: the built-in result, or the user's own expression over the rule's inputs when one is saved."""
+    custom = custom_expression(group)
+    if not custom:
+        return default
+    value = evaluate(custom, expression_env({name: float(item) for name, item in inputs.items()}), group)
+    return max(lower if lower is not None else value, min(upper if upper is not None else value, value))
+
+
+def weighted_terms(terms: list[tuple[float, float]]) -> float:
+    return run_model("risk-scoring", operation="weighted", terms=terms)
 
 
 def text(key: str) -> str:
@@ -416,8 +491,9 @@ def param(key: str) -> float:
 
 
 def version() -> str:
-    """Short fingerprint of the active parameter set, used to invalidate cached results."""
-    return hashlib.sha256(json.dumps(values(), sort_keys=True).encode()).hexdigest()[:12]
+    """Fingerprint of the decision models and active parameters for cached results."""
+    data = {"models": model_revision(), "parameters": values(), "variables": user_variables()}
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def validate(candidate: dict[str, float]) -> dict[str, float]:
@@ -438,6 +514,12 @@ def validate(candidate: dict[str, float]) -> dict[str, float]:
                 raise ValueError(f"{defs[key]['label']} must be text of up to 500 characters")
             if value.strip():
                 check_expression(value, key.removeprefix("expr."))
+            continue
+        if defs[key].get("kind") == "mode":
+            if value not in ("custom", "default"):
+                raise ValueError(f"{defs[key]['label']} must be 'custom' or 'default'")
+            if value == "custom" and not str(full.get(f"expr.{key.removeprefix('mode.')}", "")).strip():
+                raise ValueError("Save a custom expression before choosing to use it")
             continue
         if defs[key].get("kind") == "text":
             if not isinstance(value, str) or not value.strip() or len(value) > 2000:
@@ -464,6 +546,8 @@ def validate(candidate: dict[str, float]) -> dict[str, float]:
 
 
 def save(candidate: dict[str, float]) -> None:
+    candidate = {**{f"mode.{key.removeprefix('expr.')}": "custom" if str(value).strip() else "default"
+                    for key, value in candidate.items() if key.startswith("expr.") and f"mode.{key.removeprefix('expr.')}" not in candidate}, **candidate}
     full = validate(candidate)
     defs = definitions()
     changed = {key: value for key, value in full.items() if value != defs[key]["default"]}
@@ -471,6 +555,85 @@ def save(candidate: dict[str, float]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(changed, indent=2, sort_keys=True), encoding="utf-8")
     _refresh()
+
+
+# --- User-defined static variables -------------------------------------------
+
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
+_LIMIT = 1_000_000
+
+
+def _variables_path() -> Path:
+    return _path().with_name("user_variables.json")
+
+
+def user_variables() -> dict[str, dict]:
+    """Variables added by users: name -> {label, value}. Usable by name in custom expressions."""
+    try:
+        stored = json.loads(_variables_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {name: {"label": str(item.get("label") or name), "value": float(item["value"])} for name, item in stored.items()
+            if isinstance(item, dict) and isinstance(item.get("value"), (int, float))}
+
+
+def _write_variables(items: dict[str, dict]) -> None:
+    path = _variables_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(items, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _check_variable_value(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) > _LIMIT:
+        raise ValueError(f"The value must be a number between -{_LIMIT:,} and {_LIMIT:,}")
+    return float(value)
+
+
+def _referenced(name: str) -> list[str]:
+    pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])")
+    return [item[0] for key, item in _EXPRESSIONS.items() if pattern.search(saved_expression(key))]
+
+
+def add_variable(name: str, label: str, value: float) -> None:
+    name = name.strip().lower()
+    if not _NAME.fullmatch(name):
+        raise ValueError("The name must start with a letter and use only lowercase letters, digits and underscores (up to 40 characters)")
+    taken = {item["name"] for item in expression_names()} | set(_FUNCTION_ARITY) | {term for _name, terms in _EXPRESSIONS.values() for term in terms}
+    items = user_variables()
+    if name in taken or name in items:
+        raise ValueError(f"The name '{name}' is already used by a variable, formula result or function")
+    if not label.strip() or len(label) > 80:
+        raise ValueError("The label must be 1 to 80 characters")
+    _write_variables({**items, name: {"label": label.strip(), "value": _check_variable_value(value)}})
+
+
+def update_variable(name: str, label: str | None, value: float | None) -> None:
+    items = user_variables()
+    if name not in items:
+        raise ValueError(f"Unknown variable: {name}")
+    if label is not None:
+        if not label.strip() or len(label) > 80:
+            raise ValueError("The label must be 1 to 80 characters")
+        items[name]["label"] = label.strip()
+    if value is not None:
+        items[name]["value"] = _check_variable_value(value)
+    _write_variables(items)
+
+
+def delete_variable(name: str) -> None:
+    items = user_variables()
+    if name not in items:
+        raise ValueError(f"Unknown variable: {name}")
+    if used := _referenced(name):
+        raise ValueError(f"'{name}' is used by {', '.join(used)}; remove it from the formula first")
+    del items[name]
+    _write_variables(items)
+
+
+def _user_static_variables() -> list[dict]:
+    return [{"key": f"uservar.{name}", "name": name, "label": item["label"], "default": item["value"], "value": item["value"], "min": -_LIMIT, "max": _LIMIT,
+             "group": None, "groupTitle": None, "edited": False, "category": "Custom variables", "custom": True,
+             "usedIn": _referenced(name)} for name, item in user_variables().items()]
 
 
 def _history_path() -> Path:
@@ -574,8 +737,10 @@ def _group_title(group: str) -> str:
 _FORMULAS = [
     ("Overall risk", "Overall risk score",
      "{final.standalone} × Standalone + {final.network} × Network + {final.concentration} × Concentration + {final.event} × Event"),
-    ("Overall risk", "Network risk",
-     "100 × (1 − Π(1 − contribution ÷ 100)), contribution = relationship score × connected stress ÷ 100 × direction factor × confidence ÷ 100 × exposure factor"),
+    ("Overall risk", "Network risk", "100 × (1 − survival)"),
+    ("Overall risk", "Survival", "Π(1 − contribution ÷ 100), multiplied over every dependency of the counterparty"),
+    ("Overall risk", "Relationship contribution",
+     "relationship score × connected stress ÷ 100 × direction factor × confidence ÷ 100 × exposure factor"),
     ("Overall risk", "Direction factors",
      "direct {direction.direct}, strong indirect {direction.strong_indirect}, moderate indirect {direction.moderate_indirect}, weak ancillary {direction.weak_ancillary}"),
     ("Overall risk", "Connected stress",
@@ -629,6 +794,22 @@ _FORMULAS = [
 ]
 _PLACEHOLDER = re.compile(r"\{([\w.\-]+)\}")
 
+_FORMULA_MODELS = {
+    "Turnover decline severity": "turnover-decline",
+    "Sector stress severity": "early-warning",
+    "Indicator thresholds": "early-warning",
+    "Watch buffer": "early-warning",
+}
+
+_FIXED_MODELS = {
+    **dict.fromkeys(("Relationship bands", "Final risk bands", "Confidence bands", "Card risk level",
+                     "Exposure factor", "Committee recommendation"), "bands"),
+    **dict.fromkeys(("Facility EAD", "Utilisation", "Expected credit loss", "Aggregate exposure",
+                     "Eligible collateral", "Estimated recovery", "Net exposure"), "exposure"),
+    **dict.fromkeys(("Net debt", "Indicator status", "Indicator trend"), "early-warning"),
+    "Turnover change": "turnover-decline",
+}
+
 
 _FIXED_RULES = [
     ("Normalise rating", "(rating − 1) ÷ 4 × 100, rating is an integer 1 to 5"),
@@ -669,6 +850,27 @@ def _texts(keys: list[str], current: dict) -> list[dict]:
              "edited": current[key] != defs[key]["default"]} for key in keys]
 
 
+def _graph_risk_formulas() -> dict[str, str]:
+    from app.scoring.graph_risk import ADDRESS_POINTS, ADDRESS_VULNERABILITY_MIN_ENTITIES, EVIDENCE_WEIGHT, SANCTIONS_POINTS
+
+    return {
+        "Relationship graph risk score": "Evidence points + Sanctions points + Shared address points",
+        "Evidence points": f"{EVIDENCE_WEIGHT:.2f} × Evidence score",
+        "Evidence score": "(Attribute rating − 1) ÷ 4 × 100. Use 0 points if no supported evidence is available.",
+        "Sanctions points": f"{SANCTIONS_POINTS} if either endpoint has a sanctions-list match, otherwise 0.",
+        "Shared address points": (
+            f"{ADDRESS_POINTS} if both endpoints share a normalized address with a distinct entity count "
+            f"of at least {ADDRESS_VULNERABILITY_MIN_ENTITIES}, otherwise 0."
+        ),
+    }
+
+
+def _relationship_score_expression(item: dict, current: dict) -> str:
+    code = item["code"]
+    return " + ".join(f"{current[f'rel.{code}.{index}']:g} × {row['name']}"
+                      for index, row in enumerate(item["parameters"]))
+
+
 def _extra_sections(current: dict) -> list[dict]:
     from app.manufacture_data.synthetic_model import VARIABLES
     defs = definitions()
@@ -677,7 +879,8 @@ def _extra_sections(current: dict) -> list[dict]:
         code, rows = item["code"], item["parameters"]
         keys = [f"rel.{code}.{i}" for i in range(len(rows))]
         scores.append({"id": f"relationship-score:{code}", "name": f"{code} relationship score",
-                       "expression": " + ".join(f"{current[key]:g} × {row['name']}" for key, row in zip(keys, rows)),
+                       "model": "risk-scoring",
+                       "expression": _relationship_score_expression(item, current),
                        "details": None, "texts": [],
                        "parameters": [{**defs[key], "value": current[key], "edited": current[key] != defs[key]["default"],
                                        "groupTitle": _group_title(f"rel.{code}")} for key in keys]})
@@ -689,6 +892,8 @@ def _extra_sections(current: dict) -> list[dict]:
     def variable_rule(key: str) -> str:
         if key in _GEN_RULES:
             return _GEN_RULES[key]
+        if key in _GEN_RANGE and key not in _GEN_PROFILE:
+            return f"{current[f'text.var.{key}']} = random between {{gen.{key}.min}} and {{gen.{key}.max}}"
         if key in _GEN_PROFILE:
             basis = _GEN_PROFILE[key][0]
             by = f"{basis} × " if basis else ""
@@ -698,9 +903,12 @@ def _extra_sections(current: dict) -> list[dict]:
 
     variables = []
     for key in VARIABLES:
+        if key not in _GEN_RULES and key not in _GEN_PROFILE and key not in _GEN_RANGE:
+            continue
         template = variable_rule(key)
         pkeys = list(dict.fromkeys(_PLACEHOLDER.findall(template)))
         variables.append({"id": f"variable:{key}", "name": current[f"text.var.{key}"], "details": f"Variable name: {key}",
+                          "model": "exposure" if key in {"collateral", "estimated_recovery"} else "synthetic-inputs",
                           "expression": _PLACEHOLDER.sub(lambda m: f"{current[m.group(1)]:g}", template),
                           "parameters": [{**defs[k], "value": current[k], "edited": current[k] != defs[k]["default"],
                                           "groupTitle": None} for k in pkeys],
@@ -709,12 +917,19 @@ def _extra_sections(current: dict) -> list[dict]:
     for name, template in _FIXED_RULES:
         keys = list(dict.fromkeys(_PLACEHOLDER.findall(template)))
         rules.append({"id": f"rule:{name.lower()}", "name": name, "details": None, "texts": [],
+                      "model": _FIXED_MODELS.get(name, "risk-scoring"),
                       "expression": _PLACEHOLDER.sub(lambda m: f"{current[m.group(1)]:g}", template),
                       "parameters": [{**defs[key], "value": current[key], "edited": current[key] != defs[key]["default"],
                                       "groupTitle": None} for key in keys]})
-    return [{"title": "Relationship scores (editable weights)", "formulas": scores},
+    graph_risk = [{"id": f"relationship-graph:{name.lower().replace(' ', '-')}", "name": name,
+                   "model": "risk-scoring",
+                   "expression": expression, "details": None, "parameters": [], "texts": []}
+                  for name, expression in _graph_risk_formulas().items()]
+    return [{"title": "Relationship graph scoring", "formulas": graph_risk},
+            {"title": "Relationship scores (editable weights)", "formulas": scores},
             {"title": "Relationship parameter formulas and rating scales", "formulas": parameters},
-            {"title": "Fixed rules and bands", "formulas": rules}]
+            {"title": "Fixed rules and bands", "formulas": rules},
+            {"title": "Manufactured inputs", "formulas": variables}]
 
 
 _INPUT_NAMES = {
@@ -722,14 +937,23 @@ _INPUT_NAMES = {
     "operational_legal_reputation": "Operational, legal & reputation", "source_quality": "Source quality",
     "data_freshness": "Data freshness", "verification_status": "Verification status", "direct": "Direct",
     "indirect": "Indirect", "diversity": "Diversity", "exposure_concentration": "Exposure concentration",
-    "trigger_stress": "Trigger stress"}
+    "trigger_stress": "Trigger stress", "graph_attribute_rating": "Attribute rating (1–5)",
+    "graph_sanctions_match": "Sanctions-list match", "graph_address_count": "Distinct entity count"}
 
 # Drill-down: formula name -> {term as written in its text: the formula or "var:<variable>" behind that term}.
 _LINKS = {
+    "Relationship graph risk score": {"Evidence points": "Evidence points", "Sanctions points": "Sanctions points",
+                                      "Shared address points": "Shared address points"},
+    "Evidence points": {"Evidence score": "Evidence score"},
+    "Evidence score": {"Attribute rating": "var:graph_attribute_rating"},
+    "Sanctions points": {"sanctions-list match": "var:graph_sanctions_match"},
+    "Shared address points": {"distinct entity count": "var:graph_address_count"},
     "Overall risk score": {"Standalone": "Standalone component", "Network": "Network risk",
                            "Concentration": "Concentration component", "Event": "Event component"},
-    "Network risk": {"relationship score": "Relationship score", "connected stress": "Connected stress",
-                     "direction factor": "Direction factors", "confidence": "Confidence", "exposure factor": "Exposure factor"},
+    "Network risk": {"survival": "Survival"},
+    "Survival": {"contribution": "Relationship contribution"},
+    "Relationship contribution": {"relationship score": "Relationship score", "connected stress": "Connected stress",
+                                  "direction factor": "Direction factors", "confidence": "Confidence", "exposure factor": "Exposure factor"},
     "Connected stress": {"Financial & liquidity": "var:financial_liquidity", "Credit & market": "var:credit_market",
                          "Operational, legal & reputation": "var:operational_legal_reputation"},
     "Confidence": {"Source quality": "var:source_quality", "Data freshness": "var:data_freshness",
@@ -815,6 +1039,8 @@ def _hierarchy(current: dict) -> dict[str, dict]:
         nodes[name] = {"name": f"{name} risk score" if category else name,
                        "expression": _PLACEHOLDER.sub(lambda m: f"{current[m.group(1)]:g}", template),
                        "source": f"cat:{name}" if category else _NODE_SOURCE.get(name), "links": _LINKS.get(name, {})}
+    for name, expression in _graph_risk_formulas().items():
+        nodes[name] = {"name": name, "expression": expression, "source": None, "links": _LINKS.get(name, {})}
     for group, (name, _terms) in _EXPRESSIONS.items():
         if custom_expression(group):
             nodes[name]["expression"] = custom_expression(group)
@@ -831,7 +1057,10 @@ def _hierarchy(current: dict) -> dict[str, dict]:
             links[row["name"]] = key
             text = current[f"text.formula.{code}.{index}"]
             nodes[key] = {"name": key, "expression": text, "source": None, "links": _text_links(key, text, nodes)}
-        nodes[f"{code} relationship score"] = {"name": f"{code} relationship score", "expression": None, "source": None, "links": links}
+        nodes[f"{code} relationship score"] = {
+            "name": f"{code} relationship score", "expression": _relationship_score_expression(item, current),
+            "source": None, "links": links,
+        }
     return nodes
 
 
@@ -859,6 +1088,14 @@ def _static_variables(current: dict) -> list[dict]:
 
 
 def _default_expression(group: str, current: dict) -> str:
+    if group == "network":
+        return _NETWORK_DEFAULT
+    if group == "survival":
+        return _SURVIVAL_DEFAULT
+    if group == "relationship_contribution":
+        return _CONTRIBUTION_DEFAULT
+    if group in _RULES:
+        return _RULES[group][2]
     if group.startswith("cat."):
         return _PLACEHOLDER.sub(lambda m: f"{current[m.group(1)]:g}", _CATEGORY_DEFAULTS[_EXPRESSIONS[group][0]])
     return " + ".join(f"{current[f'{group}.{key}']:g} * {key}" for key in _EXPRESSIONS[group][1])
@@ -880,24 +1117,36 @@ def catalog() -> dict:
         sections.setdefault(section, []).append({
             "id": f"{section}:{name}".lower().replace(" ", "-"), "name": name,
             "expression": _PLACEHOLDER.sub(lambda m: f"{current[m.group(1)]:g}", template),
+            "model": _FORMULA_MODELS.get(name, "category-scores" if section == "Category scores" else "risk-scoring"),
             "parameters": [{**defs[key], "value": current[key], "edited": current[key] != defs[key]["default"],
                             "groupTitle": _group_title(defs[key]["group"]) if defs[key]["group"] else None,
                             "slot": f"src.{key}" in defs, "source": current.get(f"src.{key}", "default")}
                            for key in keys]})
     result = [{"title": title, "formulas": [{"details": None, "texts": [], **item} for item in items]} for title, items in sections.items()]
+    result.extend(_extra_sections(current))
     for group, (name, _terms) in _EXPRESSIONS.items():
         if custom_expression(group):
             for section in result:
                 for item in section["formulas"]:
-                    if item["name"] == name:
+                    if item["name"] == name and (item["id"] == f"rule:{name.lower()}" or group not in _RULES):
                         item["expression"] = custom_expression(group)
-    result.extend(_extra_sections(current))
+                        item["model"] = f"custom-{group}"
+    for section in result:
+        for item in section["formulas"]:
+            if item["name"] == "Network risk":
+                item["details"] = _NETWORK_DETAILS
+            for group, (name, terms, _default) in _RULES.items():
+                if item["id"] == f"rule:{name.lower()}":
+                    item["details"] = f"Names you can use: {', '.join(terms)}."
     return {"version": version(), "edited": bool(overrides()), "sources": sources(), "names": expression_names(),
-            "custom": [{"id": group, "key": f"expr.{group}", "name": name, "value": custom_expression(group),
+            "custom": [{"id": group, "key": f"expr.{group}", "name": name, "value": custom_expression(group), "saved": saved_expression(group), "active": bool(custom_expression(group)),
                         "default": _default_expression(group, current), "names": local_names(group),
-                        "description": (f"Combines {', '.join(t.replace('_', ' ') for t in terms)} into a 0–100 score" if terms
+                        "description": (f"Calculated from {', '.join(terms)}" if group in _RULES else "Combines the relationship contributions into a 0–100 network score" if group == "network"
+                                        else "Combines the relationship contributions into a survival value between 0 and 1" if group == "survival"
+                                        else "Calculates one relationship's 0–100 contribution to the network score" if group == "relationship_contribution"
+                                        else f"Combines {', '.join(t.replace('_', ' ') for t in terms)} into a 0–100 score" if terms
                                         else "Calculates the 0–100 score from the counterparty's variables")}
                        for group, (name, terms) in _EXPRESSIONS.items()],
             "total": sum(len(s["formulas"]) for s in result),
-            "variables": {"static": _static_variables(current), "inputs": _input_variables(hierarchy)},
+            "variables": {"static": [*_static_variables(current), *_user_static_variables()], "inputs": _input_variables(hierarchy)},
             "hierarchy": hierarchy, "sections": result}

@@ -4,7 +4,7 @@ import { useAppState } from "@/state/app-state";
 import { metricDetail } from "@/lib/metric-detail";
 
 import { cn } from "@/lib/utils";
-import { formatMoney, provenanceLabel, riskStyle, trendGlyph } from "@/lib/risk";
+import { formatMoney, graphRiskStyle, provenanceLabel, riskStyle, trendGlyph } from "@/lib/risk";
 import type { Money, Provenance, RiskLevel, Trend } from "@/types/risk";
 
 /* ------------------------------ RiskBadge ------------------------------ */
@@ -14,13 +14,15 @@ export function RiskBadge({
   size = "md",
   className,
   showDot = true,
+  graph = false,
 }: {
   level: RiskLevel;
   size?: "sm" | "md" | "lg";
   className?: string;
   showDot?: boolean;
+  graph?: boolean;
 }) {
-  const s = riskStyle(level);
+  const s = graph ? graphRiskStyle(level) : riskStyle(level);
   return (
     <span
       className={cn(
@@ -35,7 +37,7 @@ export function RiskBadge({
       )}
     >
       {showDot && <span className={cn("size-1.5 rounded-full", s.dot)} />}
-      {level}
+      {graph ? s.label : level}
     </span>
   );
 }

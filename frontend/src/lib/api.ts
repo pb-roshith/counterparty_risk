@@ -108,6 +108,27 @@ export async function fetchCounterpartySenzing(id: string, signal: AbortSignal):
   return response.json() as Promise<CounterpartySenzingDetails>;
 }
 
+export interface SenzingFeatureScore {
+  feature: string;
+  score: number | null;
+  inbound: string | null;
+  candidate: string | null;
+  behavior: string | null;
+}
+export interface SenzingWhy { why_key: string | null; rule_code: string | null; match_level: string | null; feature_scores: SenzingFeatureScore[] }
+
+async function fetchSenzing<T>(path: string, signal: AbortSignal): Promise<T | null> {
+  const response = await fetch(`${apiBase}/api/senzing/${path}`, { signal });
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: string } | null;
+    throw new Error(body?.detail ?? "Unable to load the Senzing explanation.");
+  }
+  return response.json() as Promise<T>;
+}
+
+export const fetchSenzingWhy = (a: string, b: string, signal: AbortSignal) =>
+  fetchSenzing<SenzingWhy>(`why?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`, signal);
 export async function deleteCounterparty(counterpartyId: string): Promise<void> {
   const response = await fetch(`${apiBase}/api/counterparties/${encodeURIComponent(counterpartyId)}`, { method: "DELETE" });
   if (!response.ok) {
@@ -167,6 +188,9 @@ export interface FormulaParameter {
   category?: string;
   readOnly?: boolean;
   usedIn?: string[];
+  /** Added by a user rather than defined in the backend; such a variable has a name usable inside formula expressions. */
+  custom?: boolean;
+  name?: string;
 }
 
 export interface FormulaText {
@@ -188,6 +212,7 @@ export interface FormulaEntry {
   id: string;
   name: string;
   expression: string;
+  model?: string;
   details: string | null;
   texts: FormulaText[];
   parameters: FormulaParameter[];
@@ -204,7 +229,11 @@ export interface CustomFormula {
   id: string;
   key: string;
   name: string;
+  /** The custom expression in use; empty when the default expression is in use. */
   value: string;
+  /** The custom expression the user saved, whether or not it is in use. */
+  saved: string;
+  active: boolean;
   default: string;
   description: string;
   /** Inputs of this formula, usable by name in its expression. */
@@ -251,6 +280,7 @@ async function formulaRequest(path: string, init?: RequestInit): Promise<Formula
 }
 
 export const fetchFormulas = () => formulaRequest("");
+export const formulaModelUrl = (model: string) => `${apiBase}/api/formulas/models/${encodeURIComponent(model)}.json`;
 export interface FormulaVersion {
   id: number;
   name: string;
@@ -263,6 +293,12 @@ export const saveFormulas = (values: Record<string, number | string>, formula?: 
   method: "PUT", headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ values, formula_id: formula?.id, formula_name: formula?.name }),
 });
+const variableRequest = (path: string, method: string, body?: object) => formulaRequest(`/variables${path}`, {
+  method, ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+});
+export const addStaticVariable = (variable: { name: string; label: string; value: number }) => variableRequest("", "POST", variable);
+export const updateStaticVariable = (name: string, change: { label?: string; value?: number }) => variableRequest(`/${encodeURIComponent(name)}`, "PUT", change);
+export const deleteStaticVariable = (name: string) => variableRequest(`/${encodeURIComponent(name)}`, "DELETE");
 export async function fetchFormulaHistory(formulaId: string): Promise<FormulaVersion[]> {
   const response = await fetch(`${apiBase}/api/formulas/history?formula_id=${encodeURIComponent(formulaId)}`);
   if (!response.ok) throw new Error(`Formula history returned ${response.status}`);

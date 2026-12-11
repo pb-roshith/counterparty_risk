@@ -1002,7 +1002,6 @@ export const graphEdges: GraphEdge[] = relSeeds.map((r) => ({
   to: r.b,
   type: r.type,
   riskLevel: r.riskLevel,
-  strength: r.strength,
 }));
 
 /* ------------------------------ Risks ------------------------------ */

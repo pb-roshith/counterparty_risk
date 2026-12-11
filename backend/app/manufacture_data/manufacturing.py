@@ -5,16 +5,20 @@ import random
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from app.configuration.decision_models import run_model
 from app.configuration.formulas import param
 from app.configuration.registry import methodology, taxonomy
+from app.exposure.service import expected_loss
 from app.models import CanonicalEntity, Evidence, Exposure, Relationship, ScoreInputs
 from app.scoring.engine import suggest_parameter_rating
-from app.manufacture_data.synthetic_model import MODEL_VERSION, calculate_all_scores, level, make_risk_cards, make_risk_drivers
+from app.scoring.graph_risk import address_counts
+from app.manufacture_data.synthetic_model import MODEL_VERSION, calculate_all_scores, level, make_risk_cards, make_risk_drivers, net_exposure, systemic_importance
 from app.manufacture_data.relationship_evidence import LEGAL_SUFFIXES, related_name, relationship_attributes
-from app.manufacture_data.relationships import attach_relationship_network
+from app.manufacture_data.relationships import build_relationship_network, plan_relationship_network
 from app.manufacture_data.exposure_assets import enrich_record
 from app.manufacture_data.indicators import generate_indicators, generate_previous_inputs
-from app.manufacture_data.organization import registration_number, synthetic_lei
+from app.manufacture_data.organization import registration_number, senzing_records, synthetic_lei
+from app.relationship_discovery.discovery import discover_relationships, shared_feature_links
 
 PREFIXES = ("Aster", "Banyan", "Cedar", "Delta", "Evergreen", "Falcon", "Granite", "Harbor", "Indigo", "Juniper")
 NAME_MODIFIERS = ("Bridge", "Crest", "Field", "Gate", "Hill", "Point", "Quay", "Ridge", "Vale", "West")
@@ -39,7 +43,12 @@ REVENUE_PER_EMPLOYEE = {
 }
 
 
-def generate_counterparties(count: int) -> tuple[str, list[dict]]:
+def plan_counterparties(count: int) -> tuple[str, list[dict]]:
+    """Generate counterparties with their entities and neutral source facts, but no relationships yet.
+
+    Relationships come from Senzing links and the rules in `app.relationship_discovery`, then
+    `finalize_counterparty` completes each record.
+    """
     if not 1 <= count <= 1000:
         raise ValueError("Count must be between 1 and 1000")
     batch_id = uuid4().hex
@@ -64,37 +73,39 @@ def generate_counterparties(count: int) -> tuple[str, list[dict]]:
         key = risk_profile.lower()
         by_profile = lambda var: param(f"gen.{var}.{key}")
         revenue = rng.randint(int(param("gen.revenue.min")), int(param("gen.revenue.max")))
-        assets = round(revenue * rng.uniform(param("gen.assets.min"), param("gen.assets.max")), 2)
-        liabilities = round(assets * rng.uniform(param("gen.liabilities.min"), param("gen.liabilities.max")), 2)
-        sizing_debt = liabilities * rng.uniform(param("gen.debt_sizing.min"), param("gen.debt_sizing.max"))
-        ead = round(rng.uniform(param("gen.ead.min"), min(param("gen.ead.max"), sizing_debt)), 2)
-        debt = round(liabilities * by_profile("debt"), 2)
-        ebitda = revenue * by_profile("ebitda")
-        if key == "moderate":
-            ebitda = max(ebitda, debt / param("gen.ebitda.leverage_floor"))
-        short_term_base = debt if key == "moderate" else liabilities
-        collateral_market_value = round(ead * by_profile("collateral_market_value"), 2)
+        def scale(value: float, factor: float) -> float:
+            return run_model("synthetic-inputs", operation="scale", value=value, factor=factor)
+
+        assets = round(scale(revenue, rng.uniform(param("gen.assets.min"), param("gen.assets.max"))), 2)
+        liabilities = round(scale(assets, rng.uniform(param("gen.liabilities.min"), param("gen.liabilities.max"))), 2)
+        sizing_debt = scale(liabilities, rng.uniform(param("gen.debt_sizing.min"), param("gen.debt_sizing.max")))
+        ead_upper = run_model("synthetic-inputs", operation="ead-upper-bound", maximum=param("gen.ead.max"),
+                              sizing_debt=sizing_debt)
+        ead = round(rng.uniform(param("gen.ead.min"), ead_upper), 2)
+        debt = round(scale(liabilities, by_profile("debt")), 2)
+        factors = {name: by_profile(name) for name in ("cash", "ebitda", "short_term_debt", "collateral_market_value",
+                                                       "limit", "legal_claims")}
+        generated = run_model("synthetic-inputs", operation="profile", revenue=revenue, assets=assets, liabilities=liabilities,
+                              ead=ead, debt=debt, moderate=key == "moderate", factors=factors,
+                              leverage_floor=param("gen.ebitda.leverage_floor"))
+        generated = {name: round(value, 2) for name, value in generated.items()}
+        collateral_market_value = generated["collateral_market_value"]
         collateral_haircut = by_profile("collateral_haircut")
-        collateral = round(collateral_market_value * (1 - collateral_haircut), 2)
-        pd, lgd, limit = by_profile("pd"), by_profile("lgd"), round(ead * by_profile("limit"), 2)
+        eligible = run_model("exposure", operation="eligible-collateral",
+                             market_value=collateral_market_value, haircut=collateral_haircut)
+        collateral = round(eligible, 2)
+        pd, lgd = by_profile("pd"), by_profile("lgd")
         direct = ("interest_cover", "covenant_headroom", "current_ratio", "incident_rate", "critical_dependency",
                   "owner_share", "ownership_complexity", "supplier_share", "replacement_months", "customer_revenue_share",
                   "overdue_receivables_share", "open_case_index", "country_risk_index", "sector_stress_index")
         metrics = {
             "ead": ead, "revenue": revenue, "assets": assets, "debt": debt,
-            "cash": round(assets * by_profile("cash"), 2), "ebitda": round(ebitda, 2),
-            "collateral": collateral, "limit": limit, "pd": pd, "lgd": lgd,
+            **generated, "collateral": collateral, "pd": pd, "lgd": lgd,
             **{name: by_profile(name) for name in direct},
             "connected_exposure": 0, "dependency_score": 0,
-            "short_term_debt": round(short_term_base * by_profile("short_term_debt"), 2),
-            "legal_claims": round(revenue * by_profile("legal_claims"), 2),
-            "collateral_haircut": collateral_haircut, "collateral_market_value": collateral_market_value,
+            "collateral_haircut": collateral_haircut,
         }
-        debt, cash, ebitda = metrics["debt"], metrics["cash"], metrics["ebitda"]
-        pd, lgd, limit = metrics["pd"], metrics["lgd"], metrics["limit"]
-        collateral_market_value = metrics["collateral_market_value"]
-        collateral_haircut = metrics["collateral_haircut"]
-        collateral = round(collateral_market_value * (1 - collateral_haircut), 2)
+        cash, ebitda = generated["cash"], generated["ebitda"]
         money = lambda amount: {"amount": round(amount, 2), "currency": "INR", "unit": "Cr"}
         company = {
             "id": entity_id, "entityType": "COMPANY", "name": name, "country": country,
@@ -122,17 +133,45 @@ def generate_counterparties(count: int) -> tuple[str, list[dict]]:
                         "exposure": exposure.model_dump(mode="json"), "risk_inputs": {},
                         "risk": {}, "category_scores": {}, "risks": [], "risk_drivers": [],
                         "category_model_version": MODEL_VERSION, "metrics": metrics,
-                        "collateral": money(collateral), "net_exposure": money(max(0, ead - collateral)),
+                        "collateral": money(collateral), "net_exposure": money(net_exposure(ead, collateral)),
                         "collateral_market_value": money(collateral_market_value), "collateral_haircut": collateral_haircut,
                         "recovery": {}, "estimated_recovery": money(0),
-                        "expected_credit_loss": round(ead * pd * lgd, 4),
+                        "expected_credit_loss": round(expected_loss(exposure), 4),
                         "relationships": [], "evidence": [], "actions": [], "early_warnings": [],
                         "methodology_version": methodology()["version"], "generated_at": now.isoformat(),
                         "provenance": "DEMO", "synthetic_data": True}
-        generated = enrich_record(attach_relationship_network(_attach_synthetic_dependency(record, rng), rng), rng)
-        generated["early_warning_previous_inputs"] = generate_previous_inputs(generated, rng)
-        generated["early_warning_indicators"] = generate_indicators(generated, rng)
-        records.append(generated)
+        records.append(plan_relationship_network(
+            _attach_synthetic_dependency(record, rng), rng, use_sanctions=index < count // 2
+        ))
+    return batch_id, records
+
+
+def finalize_counterparty(record: dict, links: list[dict], rng: random.Random | None = None,
+                          *, counts: dict[str, int] | None = None) -> dict:
+    """Complete a planned record from the Senzing links found for it.
+
+    Relationships, evidence, graph edges and everything derived from them are built only from pairs
+    Senzing related and the rules could type.
+    """
+    rng = rng or random.SystemRandom()
+    generated = enrich_record(build_relationship_network(record, discover_relationships(record, links), counts), rng)
+    generated["early_warning_previous_inputs"] = generate_previous_inputs(generated, rng)
+    generated["early_warning_indicators"] = generate_indicators(generated, rng)
+    return generated
+
+
+def generate_counterparties(count: int) -> tuple[str, list[dict]]:
+    """Plan and complete counterparties without a Senzing engine.
+
+    Candidate links come from `shared_feature_links`, a stand-in that relates records sharing an
+    indexed attribute. The API uses Senzing for this step instead.
+    """
+    batch_id, plans = plan_counterparties(count)
+    entries = [senzing_records(plan) for plan in plans]
+    counts = address_counts(entity for network in entries for entity, _ in network)
+    records = [finalize_counterparty(plan, shared_feature_links({payload["RECORD_ID"]: payload
+                                                                for _, payload in network}), counts=counts)
+               for plan, network in zip(plans, entries, strict=True)]
     return batch_id, records
 
 
@@ -144,7 +183,8 @@ def _attach_synthetic_dependency(record: dict, rng: random.Random) -> dict:
     metrics = record["metrics"]
     ead = record["exposure"]["ead"]
     profile = str(record.get("risk_profile") or "MODERATE").lower()
-    metrics["connected_exposure"] = round(ead * param(f"gen.connected_exposure.{profile}"), 2)
+    metrics["connected_exposure"] = round(run_model("synthetic-inputs", operation="scale", value=ead,
+                                                       factor=param(f"gen.connected_exposure.{profile}")), 2)
     metrics["dependency_score"] = param(f"gen.dependency_score.{profile}")
     if metrics.get("incident_rate", 0) == 0:
         metrics["incident_rate"] = round(rng.uniform(5, 75), 2)
@@ -199,7 +239,7 @@ def _attach_synthetic_dependency(record: dict, rng: random.Random) -> dict:
     risk = assessment["overall_risk"]
     company["riskScore"] = risk["score"]
     company["riskLevel"] = level(risk["score"])
-    systemic_score = .5 * category_scores["Exposure"]["score"] + .3 * category_scores["Sector"]["score"] + .2 * category_scores["Operational"]["score"]
+    systemic_score = systemic_importance(category_scores)
     company["criticality"] = {"bankRelationshipCriticality": level(category_scores["Exposure"]["score"]),
                               "sectorCriticality": level(category_scores["Sector"]["score"]),
                               "operationalCriticality": level(category_scores["Operational"]["score"]),

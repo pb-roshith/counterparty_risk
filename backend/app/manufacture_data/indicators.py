@@ -4,6 +4,7 @@ from __future__ import annotations
 import random
 from datetime import datetime, timedelta
 
+from app.configuration.decision_models import run_model
 from app.configuration.formulas import param as P, use_context
 from app.early_warning.service import sector_stress
 from app.manufacture_data.synthetic_model import Workout, fmt
@@ -33,18 +34,20 @@ def generate_indicators(record: dict, rng: random.Random | None = None) -> list[
     m, exposure, company = record["metrics"], record["exposure"], record["company"]
     periods = (("Current", {**m, "ead": exposure["ead"]}), ("Previous", record["early_warning_previous_inputs"]))
     date = record["generated_at"][:10]
+    measure_keys = ("debt", "cash", "ebitda", "covenant_headroom", "ead", "limit")
+    measures = {period: run_model("early-warning", operation="measures", **{key: inputs[key] for key in measure_keys})
+                for period, inputs in periods}
 
     def row(code: str, name: str, category: str, measure, threshold: float, lower_bad: bool,
             formula: str, unit: str = "", decimals: int = 1) -> dict:
         """`measure(workout, period, inputs)` records its own steps and returns the period's value."""
         w = Workout()
         current, previous = (measure(w, period, inputs) for period, inputs in periods)
-        breached = current <= threshold if lower_bad else current >= threshold
         buffer = P("indicator.watch_buffer")
-        watch = current <= threshold * (1 + buffer) if lower_bad else current >= threshold * (1 - buffer)
-        status = "Breached" if breached else "Watch" if watch else "Within Threshold"
-        trend = "DOWN" if current < previous else "UP" if current > previous else "FLAT"
-        adverse = current < previous if lower_bad else current > previous
+        decision = run_model("early-warning", operation="thresholds", current=current, previous=previous,
+                             threshold=threshold, lower_bad=lower_bad, buffer=buffer)
+        breached, watch = decision["breached"], decision["watch"]
+        status, trend, adverse = decision["status"], decision["trend"], decision["adverse"]
         c, p = fmt(current, 4), fmt(previous, 4)
         w.note("Trend", f"current {c} vs previous {p}" + (" (lower is worse)" if lower_bad else " (higher is worse)"),
                f"{trend}, {'adverse' if adverse else 'not adverse'}")
@@ -61,21 +64,21 @@ def generate_indicators(record: dict, rng: random.Random | None = None) -> list[
                 "current": f"{current:,.{decimals}f}{unit}", "previous": f"{previous:,.{decimals}f}{unit}",
                 "trend": trend, "adverse": adverse,
                 "threshold": f"{sign} {threshold:,.{decimals}f}{unit}",
-                "status": status, "riskLevel": "HIGH" if breached else "MODERATE" if watch else "LOW",
+                "status": status, "riskLevel": decision["risk_level"],
                 "date": date, "formula": formula, "workout": w.steps, "provenance": "DEMO"}
 
     def leverage(w: Workout, period: str, p: dict) -> float:
         net_debt = w.step(f"{period} net debt", f"max(0, debt − cash) = max(0, {fmt(p['debt'])} − {fmt(p['cash'])})",
-                          max(0, p["debt"] - p["cash"]))
+                          measures[period]["net_debt"])
         return w.step(f"{period} net debt / EBITDA", f"{fmt(net_debt)} ÷ max(EBITDA {fmt(p['ebitda'])}, 0.01)",
-                      net_debt / max(p["ebitda"], .01), 4)
+                      measures[period]["leverage"], 4)
 
     def covenant(w: Workout, period: str, p: dict) -> float:
-        return w.step(f"{period} covenant headroom (%)", f"{fmt(p['covenant_headroom'], 4)} × 100", p["covenant_headroom"] * 100, 4)
+        return w.step(f"{period} covenant headroom (%)", f"{fmt(p['covenant_headroom'], 4)} × 100", measures[period]["covenant"], 4)
 
     def utilization(w: Workout, period: str, p: dict) -> float:
         return w.step(f"{period} utilisation (%)", f"EAD {fmt(p['ead'])} ÷ max(limit {fmt(p['limit'])}, 0.01) × 100",
-                      p["ead"] / max(p["limit"], .01) * 100, 4)
+                      measures[period]["utilization"], 4)
 
     def stored(key: str, label: str):
         def measure(w: Workout, period: str, p: dict) -> float:

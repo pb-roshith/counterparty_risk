@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from math import prod
 import re
 from uuid import uuid4
 
 from app.configuration import formulas
+from app.configuration.decision_models import lookup_band, run_model
 from app.configuration.registry import methodology, relationship_definition
 from app.models import Relationship, ScoreInputs
 
@@ -17,16 +17,23 @@ def cap(value: float) -> float:
 def normalize_rating(rating: int) -> float:
     if isinstance(rating, bool) or rating not in range(1, 6):
         raise ValueError("Parameter rating must be an integer from 1 to 5")
-    return (rating - 1) / 4 * 100
+    return formulas.rule_value("rule.normalise", (rating - 1) / 4 * 100, rating=rating)
 
 
 def band(score: float, kind: str = "relationship") -> str:
     key = "relationship_bands" if kind == "relationship" else "final_bands"
-    return next(label for floor, label in reversed(methodology()[key]) if score >= floor)
+    return classify_band(score, methodology()[key])
 
 
 def confidence_band(score: float) -> str:
-    return next(label for floor, label in reversed(methodology()["confidence_bands"]) if score >= floor)
+    return classify_band(score, methodology()["confidence_bands"])
+
+
+def classify_band(score: float, bands: list) -> str:
+    label = lookup_band(score, bands)
+    if label is None:
+        raise StopIteration
+    return label
 
 
 def relationship_score(relationship: Relationship) -> dict:
@@ -44,7 +51,7 @@ def relationship_score(relationship: Relationship) -> dict:
          "observed_value": relationship.parameter_values.get(p["name"])}
         for p in definition["parameters"]
     ]
-    score = cap(sum(row["normalized_score"] * row["weight"] for row in trace))
+    score = cap(formulas.weighted_terms([(row["normalized_score"], row["weight"]) for row in trace]))
     confidence = confidence_score(relationship.source_quality, relationship.data_freshness, relationship.verification_status)
     return {"relationship_id": relationship.relationship_id, "relationship_code": relationship.relationship_code,
             "score": round(score, 4), "band": band(score), "parameters": trace,
@@ -71,12 +78,9 @@ def parent_subsidiary_measures(values: dict[str, float]) -> dict[str, float]:
         raise ValueError(f"Missing L1-01 inputs: {', '.join(sorted(missing))}")
     if values["subsidiary_ebitda"] < 0 or values["group_ebitda"] <= 0:
         raise ValueError("Negative or zero EBITDA requires approved manual review")
-    ownership = max(ratio(values["parent_shares"], values["subsidiary_shares"]), ratio(values["parent_votes"], values["total_votes"]))
-    materiality = (0.4 * ratio(values["subsidiary_revenue"], values["group_revenue"])
-                   + 0.3 * ratio(values["subsidiary_assets"], values["group_assets"])
-                   + 0.3 * ratio(values["subsidiary_ebitda"], values["group_ebitda"]))
-    support = ratio(sum(values[key] for key in ("equity_investment", "intercompany_loans", "intercompany_receivables", "guarantees", "undrawn_support", "expected_recapitalization")), values["parent_adjusted_capital"])
-    return {"Ownership and control": ownership, "Subsidiary financial materiality": materiality, "Parent exposure and support": support}
+    if any(values[key] <= 0 for key in ("subsidiary_shares", "total_votes", "group_revenue", "group_assets", "parent_adjusted_capital")):
+        raise ValueError("A positive denominator is required")
+    return run_model("risk-scoring", operation="parent-subsidiary", values=values)
 
 
 def suggest_parameter_rating(code: str, parameter_name: str, observed_value: float) -> dict:
@@ -94,26 +98,27 @@ def suggest_parameter_rating(code: str, parameter_name: str, observed_value: flo
                    re.findall(r"([1-5]):\s*(.*?)(?=\s+[1-5]:|$)", text))
     if len(clauses) != 5:
         raise ValueError("Incomplete rating thresholds")
+    def rate(comparison: str, floors: list | None = None, **options) -> int:
+        return run_model("risk-scoring", operation="rating", value=observed_value,
+                         comparison=comparison, floors=floors, **options)
+
     if parameter_name == "Overlapping tenure":
-        floors = [3, 12, 36, 60]  # input is months
-        rating = 1 + sum(observed_value >= floor for floor in floors)
+        rating = rate("ascending", [3, 12, 36, 60])  # input is months
     elif parameter_name == "Supply-path depth":
-        rating = 1 if observed_value > 5 else 2 if observed_value >= 4 else 3 if observed_value >= 3 else 4 if observed_value >= 2 else 5
+        rating = rate("supply-depth")
     elif parameter_name == "Ownership-path complexity":
-        rating = 1 if observed_value < 2 else 2 if observed_value < 4 else 3 if observed_value < 6 else 4 if observed_value <= 8 else 5
+        rating = rate("ownership-complexity")
     elif clauses[1].lower().startswith("more than"):
         numbers = [float(re.search(r"\d+(?:\.\d+)?", clauses[i]).group()) for i in (1, 2, 3, 4)]
-        rating = 1 if observed_value > numbers[0] else 2 if observed_value >= numbers[1] else 3 if observed_value >= numbers[2] else 4 if observed_value >= numbers[3] else 5
+        rating = rate("descending", numbers, first_strict=True)
     elif re.match(r"\d+(?:\.\d+)?%? or more", clauses[1], re.I):
         numbers = [float(re.search(r"\d+(?:\.\d+)?", clauses[i]).group()) for i in (1, 2, 3, 4)]
-        rating = 1 if observed_value >= numbers[0] else 2 if observed_value >= numbers[1] else 3 if observed_value >= numbers[2] else 4 if observed_value >= numbers[3] else 5
+        rating = rate("descending", numbers)
     elif clauses[1].lower().startswith("below") or re.match(r"0 to below", clauses[1], re.I):
         if any(not re.match(r"(?:\d+(?:\.\d+)?|Above \d+(?:\.\d+)?)", clauses[i], re.I) for i in (2, 3, 4, 5)):
             raise ValueError("Qualitative threshold requires an approved analyst rating")
         floors = [float(re.search(r"\d+(?:\.\d+)?", clauses[i]).group()) for i in (2, 3, 4, 5)]
-        rating = 1 + sum(observed_value >= floor for floor in floors)
-        if clauses[5].lower().startswith("above") and observed_value == floors[-1]:
-            rating = 4
+        rating = rate("ascending", floors, last_strict=clauses[5].lower().startswith("above"))
     else:
         raise ValueError("Qualitative threshold requires an approved analyst rating")
     needs_review = any(" or " in clauses[i].lower() and not clauses[i].lower().strip().endswith("or more.") for i in range(1, 6))
@@ -139,20 +144,25 @@ def stress_score(financial_liquidity: float, credit_market: float, operational_l
 def exposure_factor(connected_ead: float, applicable_limit: float | None) -> float:
     if connected_ead < 0:
         raise ValueError("EAD cannot be negative")
+    if applicable_limit is not None and applicable_limit <= 0:
+        raise ValueError("A positive denominator is required")
     if applicable_limit is None:
-        return 1.0
-    percent = ratio(connected_ead, applicable_limit)
-    return next(factor for floor, factor in reversed(methodology()["exposure_factors"]) if percent >= floor)
+        return 1
+    return lookup_band(ratio(connected_ead, applicable_limit), methodology()["exposure_factors"])
 
 
 def relationship_contribution(relationship_score_value: float, connected_stress: float, direction_factor: float, confidence_factor: float, exposure_factor_value: float) -> float:
     if any(value < 0 for value in (relationship_score_value, connected_stress, direction_factor, confidence_factor, exposure_factor_value)):
         raise ValueError("Risk contribution inputs cannot be negative")
-    return cap(relationship_score_value * connected_stress / 100 * direction_factor * confidence_factor * exposure_factor_value)
+    default = run_model("risk-scoring", operation="relationship-contribution",
+                        factors=[relationship_score_value, connected_stress, direction_factor, confidence_factor, exposure_factor_value])
+    return formulas.rule_value("relationship_contribution", default, 0, 100, relationship_score=relationship_score_value,
+                               connected_stress=connected_stress, direction_factor=direction_factor,
+                               confidence_factor=confidence_factor, exposure_factor=exposure_factor_value)
 
 
 def network_risk(contributions: list[float]) -> float:
-    return cap(100 * (1 - prod(1 - cap(value) / 100 for value in contributions)))
+    return formulas.network_score(contributions, run_model("risk-scoring", operation="network", contributions=contributions))
 
 
 def final_risk(standalone: float, network: float, concentration: float, event: float) -> dict:
@@ -169,7 +179,8 @@ def final_risk(standalone: float, network: float, concentration: float, event: f
 
 def calculate_counterparty(inputs: ScoreInputs, relationships: list[Relationship], connected_eads: dict[str, float] | None = None) -> dict:
     connected_eads = connected_eads or {}
-    strongest_by_dependency = {}
+    rows = []
+    routes = []
     # One economic dependency can have many source records; take its strongest
     # verified route rather than inflating the network score with duplicates.
     for relationship in relationships:
@@ -192,9 +203,10 @@ def calculate_counterparty(inputs: ScoreInputs, relationships: list[Relationship
                               "confidence_score": confidence, "direction_factor": direction,
                               "exposure_factor": exp_factor, "contribution": round(value, 4),
                               "evidence_ids": list(dict.fromkeys(relationship.evidence_ids))}
-        if key not in strongest_by_dependency or row["contribution"] > strongest_by_dependency[key]["contribution"]:
-            strongest_by_dependency[key] = row
-    contributions = list(strongest_by_dependency.values())
+        routes.append((len(rows), key, row["contribution"]))
+        rows.append(row)
+    strongest = run_model("risk-scoring", operation="strongest-contributions", routes=routes)
+    contributions = [rows[index] for index in strongest]
     network = network_risk([row["contribution"] for row in contributions])
     formulas.add_context(network=network)
     result = final_risk(inputs.standalone, network, inputs.concentration, inputs.event)

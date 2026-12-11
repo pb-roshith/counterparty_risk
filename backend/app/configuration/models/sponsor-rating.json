@@ -1,0 +1,92 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "inputNode",
+      "name": "Sponsor ownership %",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    },
+    {
+      "id": "rating",
+      "type": "decisionTableNode",
+      "name": "Sponsor ownership rating",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "content": {
+        "hitPolicy": "first",
+        "passThrough": false,
+        "executionMode": "single",
+        "inputs": [
+          {
+            "id": "ownership",
+            "name": "Ownership %",
+            "field": "ownership"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "rating",
+            "name": "Rating (1-5)",
+            "field": "rating"
+          }
+        ],
+        "rules": [
+          {
+            "_id": "majority",
+            "ownership": "> 50",
+            "rating": "5"
+          },
+          {
+            "_id": "significant",
+            "ownership": ">= 20",
+            "rating": "3"
+          },
+          {
+            "_id": "minority",
+            "ownership": ">= 10",
+            "rating": "2"
+          },
+          {
+            "_id": "minor",
+            "rating": "1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "output",
+      "type": "outputNode",
+      "name": "Result",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "input-rating",
+      "type": "edge",
+      "sourceId": "input",
+      "targetId": "rating"
+    },
+    {
+      "id": "rating-output",
+      "type": "edge",
+      "sourceId": "rating",
+      "targetId": "output"
+    }
+  ]
+}

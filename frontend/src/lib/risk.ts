@@ -1,6 +1,7 @@
 import type { Confidence, Money, Provenance, RiskLevel, Trend } from "@/types/risk";
 
-export const RISK_LEVELS: RiskLevel[] = ["LOW", "MODERATE", "HIGH", "CRITICAL", "UNKNOWN"];
+export const GRAPH_RISK_LEVELS = ["LOW", "MODERATE", "HIGH", "UNKNOWN"] as const;
+export type GraphRiskLevel = (typeof GRAPH_RISK_LEVELS)[number];
 
 interface RiskStyle {
   label: string;
@@ -63,6 +64,13 @@ export const riskStyles: Record<RiskLevel, RiskStyle> = {
 
 export const riskStyle = (level: RiskLevel | undefined) => riskStyles[level ?? "UNKNOWN"];
 
+export const graphRiskLevel = (level: RiskLevel): GraphRiskLevel => level === "CRITICAL" ? "HIGH" : level;
+
+const graphHighStyle = { ...riskStyles.CRITICAL, label: "High" };
+
+export const graphRiskStyle = (level: RiskLevel): RiskStyle =>
+  graphRiskLevel(level) === "HIGH" ? graphHighStyle : riskStyle(level);
+
 export const levelFromScore = (score: number): RiskLevel =>
   score >= 80 ? "CRITICAL" : score >= 65 ? "HIGH" : score >= 40 ? "MODERATE" : "LOW";
 
@@ -81,6 +89,7 @@ export function formatMoney(money: Money | undefined, opts?: { compact?: boolean
 export const formatNumber = (n: number) => n.toLocaleString("en-IN");
 
 export const formatPct = (n: number, digits = 0) => `${(n * 100).toFixed(digits)}%`;
+export const formatRelationshipRisk = (score?: number) => score == null ? "—" : `${score} / 100`;
 
 export const trendGlyph: Record<Trend, string> = { UP: "▲", DOWN: "▼", FLAT: "▬" };
 

@@ -1,0 +1,55 @@
+{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "inputNode",
+      "name": "Inputs",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    },
+    {
+      "id": "calculate",
+      "type": "functionNode",
+      "name": "Validated custom formula",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "content": {
+        "source": "\nfunction evaluate(node, inputs) {\n  if (typeof node === \"number\") return node;\n  if (typeof node === \"string\") return inputs[node];\n  const [op, ...children] = node;\n  const args = children.map((child) => evaluate(child, inputs));\n  const [a, b, c] = args;\n  switch (op) {\n    case \"Add\": return a + b;\n    case \"Sub\": return a - b;\n    case \"Mult\": return a * b;\n    case \"Div\":\n      if (b === 0) throw new Error(\"float division by zero\");\n      return a / b;\n    case \"Mod\": {\n      if (b === 0) throw new Error(\"float modulo\");\n      const remainder = a % b;\n      return remainder && (remainder < 0) !== (b < 0) ? remainder + b : remainder;\n    }\n    case \"USub\": return -a;\n    case \"UAdd\": return a;\n    case \"Pow\":\n    case \"pow\":\n      if (a === 0 && b < 0) throw new Error(\"0.0 cannot be raised to a negative power\");\n      return a ** b;\n    case \"sqrt\":\n      if (a < 0) throw new Error(\"math domain error\");\n      return Math.sqrt(a);\n    case \"square\": return a * a;\n    case \"abs\": return Math.abs(a);\n    case \"min\": return Math.min(...args);\n    case \"max\": return Math.max(...args);\n    case \"clip\": return Math.min(c ?? 100, Math.max(b ?? 0, a));\n    case \"ratio\": return b > 0 ? a / b : 0;\n    case \"log\":\n      if (a <= 0 || (b !== undefined && b <= 0)) throw new Error(\"math domain error\");\n      if (b === 1) throw new Error(\"float division by zero\");\n      return b === undefined ? Math.log(a) : Math.log(a) / Math.log(b);\n    case \"exp\":\n      if (Math.exp(a) === Infinity) throw new Error(\"math range error\");\n      return Math.exp(a);\n    default: throw new Error(\"Unknown formula operation\");\n  }\n}\n\nconst savedExpression = null;\n\nfunction calculate({ expression, inputs }) {\n  try {\n    expression = savedExpression ?? expression;\n    const value = evaluate(expression, inputs);\n    return Number.isFinite(value) ? { value } : { error: \"The formula does not produce a finite number\" };\n  } catch (error) {\n    return { error: \"The formula cannot be calculated: \" + error.message };\n  }\n}\n\n// The Python adapter uses an encoded payload to keep binary floating-point precision.\nexport const handler = (input) => {\n  const encoded = typeof input.payload === \"string\";\n  const result = calculate(encoded ? JSON.parse(input.payload) : input);\n  return encoded ? { payload: JSON.stringify(result) } : { result };\n};"
+      }
+    },
+    {
+      "id": "output",
+      "type": "outputNode",
+      "name": "Result",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "content": {
+        "schema": ""
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "input-calculate",
+      "type": "edge",
+      "sourceId": "input",
+      "targetId": "calculate"
+    },
+    {
+      "id": "calculate-output",
+      "type": "edge",
+      "sourceId": "calculate",
+      "targetId": "output"
+    }
+  ]
+}

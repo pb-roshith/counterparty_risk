@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from app.manufacture_data.indicators import generate_indicators
-from app.manufacture_data.synthetic_model import (COMPONENT_CATEGORIES, level, make_risk_cards, make_risk_drivers,
-                                                  score_categories)
+from app.manufacture_data.synthetic_model import (category_components, level, make_risk_cards, make_risk_drivers,
+                                                  score_categories, systemic_importance)
 
 
 def recalculate_all(services, risk_summary) -> int:
@@ -18,8 +18,7 @@ def recalculate_all(services, risk_summary) -> int:
         if not metrics or entity_id not in services.risk_inputs:
             continue
         categories = score_categories(metrics)
-        components = {name: round(sum(categories[key]["score"] for key in keys) / len(keys), 2)
-                      for name, keys in COMPONENT_CATEGORIES.items()}
+        components = category_components(categories)
         inputs = services.risk_inputs[entity_id].model_copy(update=components)
         services.risk_inputs[entity_id] = inputs
         indicators = generate_indicators(record)
@@ -30,7 +29,7 @@ def recalculate_all(services, risk_summary) -> int:
         summary = risk_summary(entity_id, services)
         final = summary["final_risk"]
         company = {**record["company"], "riskScore": final["score"], "riskLevel": level(final["score"])}
-        systemic = .5 * categories["Exposure"]["score"] + .3 * categories["Sector"]["score"] + .2 * categories["Operational"]["score"]
+        systemic = systemic_importance(categories)
         company["criticality"] = {**company.get("criticality", {}),
                                   "bankRelationshipCriticality": level(categories["Exposure"]["score"]),
                                   "sectorCriticality": level(categories["Sector"]["score"]),

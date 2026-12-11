@@ -15,6 +15,7 @@ import {
   Sigma,
   Vault,
   Wallet,
+  Workflow,
 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -46,6 +47,7 @@ const nav = [
   { to: "/contagion", label: "Contagion Risk", icon: ShieldAlert },
   { to: "/early-warning", label: "Early Warning Indicators", icon: Signal },
   { to: "/formulas", label: "Formulas", icon: Sigma },
+  { to: "/gorules", label: "Rule Management", icon: Workflow },
   { to: "/manufacture-data", label: "Manufacture Data", icon: DatabaseZap },
 ] as const;
 
@@ -133,7 +135,7 @@ function SidebarBrand() {
 function CompanyContextBar() {
   const { company, dossier, counterparties, setSelectorOpen } = useAppState();
   const pathname = useLocation().pathname;
-  if (pathname.startsWith("/counterparties") || pathname.startsWith("/formulas") || pathname.startsWith("/manufacture-data")) return null;
+  if (pathname.startsWith("/counterparties") || pathname.startsWith("/formulas") || pathname.startsWith("/gorules") || pathname.startsWith("/manufacture-data")) return null;
   if (counterparties.length === 0) return <div className="border-b border-border bg-surface px-4 py-3 text-sm text-muted-foreground lg:px-6">No counterparty selected</div>;
   const s = riskStyle(company.riskLevel);
 
@@ -211,6 +213,8 @@ function TopHeader() {
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
+  // GoRules fills the whole area under the header, so it has no page padding.
+  const fullBleed = useLocation().pathname.startsWith("/gorules");
   return (
     <div className="flex min-h-screen bg-background">
       {/* permanent sidebar */}
@@ -223,7 +227,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <TopHeader />
         <CompanyContextBar />
         <MobileRouteTabs />
-        <main className="flex-1 px-4 py-5 lg:px-6">{children}</main>
+        <main className={fullBleed ? "flex min-w-0 flex-1 flex-col" : "flex-1 px-4 py-5 lg:px-6"}>{children}</main>
       </div>
 
       <CounterpartySelector />

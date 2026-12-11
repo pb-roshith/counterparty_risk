@@ -58,6 +58,8 @@ export interface DetailAction {
 export interface DetailPayload {
   kind: "RISK" | "RELATIONSHIP" | "ENTITY" | "EVIDENCE" | "ACTION" | "ASSET";
   title: string;
+  /** Which edge the panel slides in from; defaults to the right. */
+  side?: "left" | "right" | undefined;
   subtitle?: string | undefined;
   riskLevel?: RiskLevel | undefined;
   score?: number | undefined;
@@ -65,6 +67,8 @@ export interface DetailPayload {
   reasons?: string[] | undefined;
   rows?: DetailRow[] | undefined;
   relationshipEvidence?: { id: string; title: string; connection: string; rows: DetailRow[] }[] | undefined;
+  /** The pair of entities to explain with Senzing "why entities". */
+  senzingWhy?: [string, string] | undefined;
   /** Step-by-step calculation of the formula, shown at the bottom of the drawer. */
   workout?: WorkoutStep[] | undefined;
   narrative?: string | undefined;

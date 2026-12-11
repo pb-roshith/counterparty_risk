@@ -20,7 +20,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app.configuration import formulas
-from app.manufacture_data.synthetic_model import build_context
+from app.configuration.decision_models import model_json
+from app.manufacture_data.synthetic_model import build_context, level
 from app.configuration.registry import methodology, relationship_definition, taxonomy
 from app.recalculate import recalculate_all
 from app.ai_provider import ai_configured, ai_provider
@@ -34,14 +35,14 @@ from app.graph.repository import MemoryGraphRepository, Neo4jGraphRepository
 from app.ingestion.pipeline import ingest
 from app.metadata.store import MetadataStore
 from app.manufacture_data.indicators import attach_indicator_workouts
-from app.manufacture_data.manufacturing import generate_counterparties
-from app.manufacture_data.organization import (
-    DATA_SOURCE as MANUFACTURED_DATA_SOURCE, organization_record, related_entity_record, with_relationships,
-)
+from app.manufacture_data.manufacturing import finalize_counterparty, plan_counterparties
+from app.manufacture_data.sanctions import DATA_SOURCE as SANCTIONS_DATA_SOURCE, dataset_records
+from app.manufacture_data.organization import DATA_SOURCE as MANUFACTURED_DATA_SOURCE, senzing_records
 from app.models import CanonicalEntity, Evidence, Exposure, Facility, Relationship, ScoreInputs, SourceRecord
 from app.relationship_discovery.detectors import DetectionContext, detector_registry
 from app.scoring.engine import calculate_counterparty, confidence_score, parent_subsidiary_measures, relationship_score, suggest_parameter_rating
-from app.scoring.insights import committee_score, connectivity_score, contagion_score
+from app.scoring.graph_risk import ADDRESS_VULNERABILITY_MIN_ENTITIES, address_counts, normalized_addresses, relationship_screening
+from app.scoring.insights import committee_score, connectivity_score, contagion_score, scenario_severity
 from app.security.access import require_write_access
 from app.manufacture_data.synthetic_model import assess_demo_profile, attach_workouts, overall_workout
 from app.reports import AGENTS, SECTION_FIELDS, render_pdf
@@ -103,35 +104,6 @@ def persist_manufactured_graph(neo4j: Neo4jGraphRepository, record: dict) -> Non
     neo4j.save_manufactured_view(record)
 
 
-def backfill_senzing_graph_entities(graph: MemoryGraphRepository, neo4j: Neo4jGraphRepository,
-                                   resolver: SenzingEntityResolutionProvider, companies: dict[str, dict]) -> None:
-    from senzing import SzNotFoundError
-
-    entities = {
-        entity_id: entity for entity_id, entity in graph.entities.items()
-        if entity.provenance == "DEMO" and (entity_id in companies
-            or (entity_id.startswith("LINK-MFG-") and entity_id[5:25] in companies))
-    }
-    outgoing = defaultdict(list)
-    for edge in graph.relationships.values():
-        if edge.provenance == "DEMO" and edge.source_entity_id in entities and edge.target_entity_id in entities:
-            outgoing[edge.source_entity_id].append((edge.target_entity_id, edge.relationship_code))
-    for entity_id, entity in entities.items():
-        try:
-            current = resolver.manufactured_organization_record(entity_id)
-        except SzNotFoundError:
-            current = None
-        payload = current or (organization_record(companies[entity_id]) if entity_id in companies
-                              else related_entity_record(entity.model_dump()))
-        linked = with_relationships(payload, outgoing[entity_id])
-        if linked == current and entity.senzing_entity_id:
-            continue
-        resolved_id = resolver.save_manufactured_organization(linked)
-        updated = entity.model_copy(update={"senzing_entity_id": resolved_id})
-        neo4j.upsert_entity(updated)
-        graph.upsert_entity(updated)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     metadata = MetadataStore()
@@ -152,7 +124,7 @@ async def lifespan(app: FastAPI):
     factory = None
     try:
         if os.getenv("SENZING_PROVIDER", "mock") == "senzing":
-            from senzing import SzLicenseError
+            from senzing import SzError
             from senzing_core import SzAbstractFactoryCore
 
             config_json = os.getenv("SENZING_ENGINE_CONFIGURATION_JSON")
@@ -169,17 +141,19 @@ async def lifespan(app: FastAPI):
             config_id = manager.get_default_config_id()
             config = manager.create_config_from_config_id(config_id)
             registry = json.loads(config.get_data_source_registry())
-            if MANUFACTURED_DATA_SOURCE not in {row["DSRC_CODE"] for row in registry["DATA_SOURCES"]}:
-                config.register_data_source(MANUFACTURED_DATA_SOURCE)
-                manager.set_default_config(config.export(), "Register manufactured counterparties")
+            sources = {row["DSRC_CODE"] for row in registry["DATA_SOURCES"]}
+            missing_sources = {MANUFACTURED_DATA_SOURCE, SANCTIONS_DATA_SOURCE} - sources
+            if missing_sources:
+                for source in sorted(missing_sources):
+                    config.register_data_source(source)
+                manager.set_default_config(config.export(), "Register counterparty data sources")
             resolver = SenzingEntityResolutionProvider(factory.create_engine(), mappings)
-            if neo4j:
-                try:
-                    backfill_senzing_graph_entities(graph, neo4j, resolver, {
-                        record["entity"]["canonical_entity_id"]: record["company"] for record in manufactured
-                    })
-                except SzLicenseError as exc:
-                    logger.warning("Senzing backfill paused by the license limit. Deletion remains available. %s", exc)
+            try:
+                sanctions = dataset_records()
+                resolver.load_sanctions_dataset(sanctions)
+                logger.info("OpenSanctions snapshot available in Senzing (%d records).", len(sanctions))
+            except SzError as exc:
+                logger.warning("OpenSanctions import incomplete. Manufacturing can still use the local snapshot. %s", exc)
         else:
             resolver = MockEntityResolutionProvider()
         stored_exposures = metadata.exposures()
@@ -230,6 +204,17 @@ class FormulaUpdate(BaseModel):
     formula_name: str | None = None
 
 
+class VariableCreate(BaseModel):
+    name: str
+    label: str
+    value: float
+
+
+class VariableUpdate(BaseModel):
+    label: str | None = None
+    value: float | None = None
+
+
 def _apply_formulas(s: Services, request: Request, action: str, change) -> dict:
     _require_local_or_key(request)
     try:
@@ -246,6 +231,21 @@ def get_formulas():
     return formulas.catalog()
 
 
+@app.get("/api/formulas/models/{name}.json")
+def download_formula_model(name: str):
+    try:
+        if name.startswith("custom-") and name != "custom-expression":
+            model = formulas.custom_model_json(name.removeprefix("custom-"))
+        else:
+            model = model_json(name)
+    except KeyError as error:
+        raise HTTPException(404, "Unknown decision model") from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return Response(model, media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.json"'})
+
+
 @app.put("/api/formulas")
 def update_formulas(payload: FormulaUpdate, request: Request, s: Services = Depends(services)):
     def change() -> None:
@@ -253,6 +253,21 @@ def update_formulas(payload: FormulaUpdate, request: Request, s: Services = Depe
         if payload.formula_id:
             formulas.record_history(payload.formula_id, payload.formula_name or payload.formula_id, payload.values)
     return _apply_formulas(s, request, "update_formulas", change)
+
+
+@app.post("/api/formulas/variables")
+def add_static_variable(payload: VariableCreate, request: Request, s: Services = Depends(services)):
+    return _apply_formulas(s, request, "add_static_variable", lambda: formulas.add_variable(payload.name, payload.label, payload.value))
+
+
+@app.put("/api/formulas/variables/{name}")
+def update_static_variable(name: str, payload: VariableUpdate, request: Request, s: Services = Depends(services)):
+    return _apply_formulas(s, request, "update_static_variable", lambda: formulas.update_variable(name, payload.label, payload.value))
+
+
+@app.delete("/api/formulas/variables/{name}")
+def delete_static_variable(name: str, request: Request, s: Services = Depends(services)):
+    return _apply_formulas(s, request, "delete_static_variable", lambda: formulas.delete_variable(name))
 
 
 @app.get("/api/formulas/history")
@@ -354,28 +369,76 @@ def search_senzing(payload: SenzingSearch, request: Request, s: Services = Depen
 
 
 def manufactured_network(s: Services, entity_id: str, depth: int) -> tuple[set[str], set[frozenset[str]]]:
+    """Entities within `depth` of a record along relationships that Senzing also relates."""
     if not isinstance(s.resolver, SenzingEntityResolutionProvider):
         raise HTTPException(503, "Senzing is required to traverse manufactured relationships.")
     from senzing import SzError
 
     try:
-        return s.resolver.manufactured_network(entity_id, depth)
+        senzing_links = s.resolver.manufactured_links(entity_id, depth)
     except SzError as exc:
         raise HTTPException(503, "Senzing could not traverse this relationship network.") from exc
+    related = {frozenset((link["a"], link["b"])) for link in senzing_links}
+    links = {frozenset((edge.source_entity_id, edge.target_entity_id)) for edge in s.graph.relationships.values()} & related
+    reached = {entity_id}
+    frontier = reached
+    for _ in range(depth):
+        frontier = set().union(*(link for link in links if link & frontier)) - reached
+        if not frontier:
+            break
+        reached |= frontier
+    return reached, {link for link in links if link <= reached}
 
 
-def graph_view_with_senzing(s: Services, entity_id: str, view: dict) -> dict:
+def graph_scoring_profiles(graph: MemoryGraphRepository) -> dict[str, dict]:
+    fields = {"canonical_entity_id", "senzing_entity_id", "addresses", "sanctions_record_id", "legal_name"}
+    return {key: entity.model_dump(include=fields) for key, entity in graph.entities.copy().items()}
+
+
+def graph_view_with_senzing(s: Services, entity_id: str, view: dict, *,
+                            profiles: dict[str, dict] | None = None,
+                            counts: dict[str, int] | None = None) -> dict:
     graph = view.get("graph_data")
     if not graph:
         return view
     _, links = manufactured_network(s, entity_id, 2)
+    if profiles is None:
+        profiles = graph_scoring_profiles(s.graph)
+    if counts is None:
+        counts = address_counts(profiles.values())
     edges = [edge for edge in graph["edges"] if frozenset((edge["from"], edge["to"])) in links]
     ids = {edge["relationshipId"] for edge in edges}
-    nodes = {entity_id, *(node for edge in edges for node in (edge["from"], edge["to"]))}
+    rows = []
+    scores = {}
+    as_of = date.today()
+    for row in view.get("relationships", []):
+        if row["relationshipId"] not in ids:
+            continue
+        source, target = profiles.get(row["entityA"]), profiles.get(row["entityB"])
+        if source and target:
+            score, factors, workout = relationship_screening(
+                source, target, counts, row.get("taxonomyId", "").removeprefix("TX-"),
+                row.get("keyAttributes") or {}, as_of,
+            )
+            row = {**row, "riskScore": score, "riskFactors": factors, "riskWorkout": workout}
+            scores[row["relationshipId"]] = score
+        rows.append(row)
+    edges = [{**edge, "riskScore": scores[edge["relationshipId"]], "riskLevel": level(scores[edge["relationshipId"]])}
+             if edge["relationshipId"] in scores else edge for edge in edges]
+    node_ids = {entity_id, *(node for edge in edges for node in (edge["from"], edge["to"]))}
+    nodes = []
+    for node in graph["nodes"]:
+        if node["id"] in node_ids:
+            entity = profiles.get(node["id"])
+            if entity:
+                count = max((counts.get(address, 0) for address in normalized_addresses(entity)), default=0)
+                node = {**node, "sanctionsRecordId": entity["sanctions_record_id"],
+                        "addressVulnerabilityCount": count if count >= ADDRESS_VULNERABILITY_MIN_ENTITIES else None}
+            nodes.append(node)
     return {
         **view,
-        "graph_data": {**graph, "edges": edges, "nodes": [node for node in graph["nodes"] if node["id"] in nodes]},
-        "relationships": [row for row in view.get("relationships", []) if row["relationshipId"] in ids],
+        "graph_data": {**graph, "edges": edges, "nodes": nodes},
+        "relationships": rows,
         "contagion_paths": [path for path in view.get("contagion_paths", []) if path["id"] in ids],
     }
 
@@ -400,9 +463,12 @@ def traversal_graph(s: Services, entity_id: str, depth: int) -> MemoryGraphRepos
 def manufactured_counterparties(s: Services = Depends(services)):
     rows = s.metadata.manufactured_counterparties()
     if s.neo4j:
+        profiles = graph_scoring_profiles(s.graph)
+        counts = address_counts(profiles.values())
         for row in rows:
             entity_id = row["entity"]["canonical_entity_id"]
-            row.update(graph_view_with_senzing(s, entity_id, s.neo4j.manufactured_view(entity_id)))
+            row.update(graph_view_with_senzing(s, entity_id, s.neo4j.manufactured_view(entity_id),
+                                              profiles=profiles, counts=counts))
     return [attach_indicator_workouts(attach_workouts(row)) for row in rows]
 
 
@@ -471,27 +537,31 @@ def manufacture_counterparties(payload: ManufactureRequest, request: Request, s:
         raise HTTPException(503, "Configure Neo4j before generating graph-backed records")
     if not isinstance(s.resolver, SenzingEntityResolutionProvider):
         raise HTTPException(503, "Enable Senzing before generating counterparties")
+    from senzing import SzError
+
     with manufactured_write_lock:
-        batch_id, records = generate_counterparties(payload.count)
+        batch_id, planned = plan_counterparties(payload.count)
+        records = []
         senzing_ids = []
         graph_ids = set()
         try:
-            for record in records:
-                entity_id = record["entity"]["canonical_entity_id"]
-                outgoing = defaultdict(list)
-                for edge in [record["relationship"], *record["graph_relationships"]]:
-                    outgoing[edge["source_entity_id"]].append((edge["target_entity_id"], edge["relationship_code"]))
-                entries = [(record["entity"], organization_record(record["company"]))]
-                entries.extend((entity, related_entity_record(entity)) for entity in record["related_entities"])
-                if record.get("related_entity"):
-                    entity = record["related_entity"]
-                    entries.append((entity, related_entity_record(entity)))
-                for entity, source_record in entries:
-                    source_id = source_record["RECORD_ID"]
-                    senzing_ids.append(source_id)
-                    entity["senzing_entity_id"] = s.resolver.save_manufactured_organization(
-                        with_relationships(source_record, outgoing[source_id])
-                    )
+            entries = [senzing_records(plan) for plan in planned]
+            for network in entries:
+                # Senzing receives attributes only. It is never told which entities are related or how.
+                for entity, source_record in network:
+                    senzing_ids.append(source_record["RECORD_ID"])
+                    entity["senzing_entity_id"] = s.resolver.save_manufactured_organization(source_record)
+            profiles = graph_scoring_profiles(s.graph)
+            profiles.update((entity["canonical_entity_id"], entity) for network in entries for entity, _ in network)
+            counts = address_counts(profiles.values())
+            for plan in planned:
+                entity_id = plan["entity"]["canonical_entity_id"]
+                try:
+                    links = s.resolver.manufactured_links(entity_id, 2)
+                except SzError as exc:
+                    raise HTTPException(503, "Senzing could not find related entities.") from exc
+                record = finalize_counterparty(plan, links, counts=counts)
+                records.append(record)
                 graph_ids.add(entity_id)
                 persist_manufactured_graph(s.neo4j, record)
             s.metadata.save_manufactured_batch(batch_id, records)
@@ -593,6 +663,28 @@ def counterparty_senzing(entity_id: str, request: Request, s: Services = Depends
     if resolved_id is None:
         raise HTTPException(404, "No Senzing record is available for this entity.")
     return {"senzing_entity_id": resolved_id, "record": record}
+
+
+def _senzing_explanation(request: Request, s: Services, entity_ids: tuple[str, ...], explain):
+    _require_local_or_key(request)
+    if any(not (e in s.graph.entities and e.startswith(("MFG-", "LINK-MFG-"))) for e in entity_ids):
+        raise HTTPException(404, "No Senzing record is available for this entity.")
+    if not isinstance(s.resolver, SenzingEntityResolutionProvider):
+        raise HTTPException(503, "Senzing is currently unavailable.")
+    from senzing import SzNotFoundError
+
+    try:
+        return explain(s.resolver)
+    except SzNotFoundError:
+        raise HTTPException(404, "No Senzing record is available for this entity.") from None
+    except Exception as exc:  # an unhandled 500 carries no CORS headers, so the browser would only report "Failed to fetch"
+        logging.getLogger(__name__).exception("Senzing explanation failed")
+        raise HTTPException(503, f"Senzing could not explain this match: {type(exc).__name__}: {exc}") from exc
+
+
+@app.get("/api/senzing/why")
+def senzing_why(a: str, b: str, request: Request, s: Services = Depends(services)):
+    return _senzing_explanation(request, s, (a, b), lambda resolver: resolver.why_entities(a, b))
 
 
 @app.get("/api/counterparties/{entity_id}")
@@ -710,6 +802,17 @@ class SectorStressRequest(BaseModel):
     market_indicator_score: float
 
 
+class ScenarioSeverityRequest(BaseModel):
+    trigger_stress: float = Field(ge=0, le=100)
+    connectivity: float = Field(ge=0, le=100)
+    contagion: float = Field(ge=0, le=100)
+
+
+@app.post("/api/calculate/scenario-severity")
+def calculate_scenario_severity(payload: ScenarioSeverityRequest, actor: str = Depends(require_write_access)):
+    return {"score": round(scenario_severity(**payload.model_dump()), 4)}
+
+
 @app.post("/api/early-warning/sector")
 def sector_warning(request: SectorStressRequest, actor: str = Depends(require_write_access)):
     try:
@@ -761,7 +864,8 @@ def _risk_summary(entity_id: str, s: Services):
             edges.append(edge.model_copy(update={"source_entity_id": entity_id, "target_entity_id": other}))
     if not edges and not s.risk_inputs[entity_id].no_connections_verified:
         raise HTTPException(422, "No reviewed network evidence or verified no-connection assertion")
-    eads = {other: aggregate(s.exposures, {other})["ead"] for other in s.graph.entities}
+    targets = {edge.target_entity_id for edge in edges if edge.target_entity_id in s.graph.entities}
+    eads = {other: aggregate(s.exposures, {other})["ead"] for other in targets}
     fingerprint = hashlib.sha256(json.dumps({"entity_id": entity_id, "inputs": s.risk_inputs[entity_id].model_dump(mode="json"),
                                      "relationships": [edge.model_dump(mode="json") for edge in edges],
                                      "eads": eads, "methodology_version": methodology()["version"],

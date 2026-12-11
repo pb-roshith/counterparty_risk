@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { formatMoney, riskStyle } from "@/lib/risk";
+import { formatMoney, formatRelationshipRisk, GRAPH_RISK_LEVELS, graphRiskLevel, graphRiskStyle, type GraphRiskLevel } from "@/lib/risk";
 import { Button } from "@/components/ui/button";
 import type {
   EntityType,
@@ -25,7 +25,6 @@ import type {
   GraphViewMode,
   RelationshipGraphData,
   RelationshipLevel,
-  RiskLevel,
 } from "@/types/risk";
 
 export const graphViewModes: Array<{ id: GraphViewMode; label: string }> = [
@@ -54,7 +53,7 @@ const OWNERSHIP_TYPES = [
 
 export interface GraphFilters {
   levels: RelationshipLevel[] | "ALL";
-  riskLevels: RiskLevel[];
+  riskLevels: GraphRiskLevel[];
 }
 
 export function RelationshipGraph({
@@ -143,7 +142,7 @@ export function RelationshipGraph({
       if (n.id === data.centerId) return true;
       if (collapsed && n.level !== "LEVEL_1") return false;
       if (filters.levels !== "ALL" && !filters.levels.includes(n.level)) return false;
-      if (filters.riskLevels.length && !filters.riskLevels.includes(n.riskLevel)) return false;
+      if (filters.riskLevels.length && !filters.riskLevels.includes(graphRiskLevel(n.riskLevel))) return false;
       if (mode === "OWNERSHIP") {
         return data.edges.some(
           (e) =>
@@ -162,7 +161,7 @@ export function RelationshipGraph({
       data.edges.filter((e) => {
         if (!visibleIds.has(e.from) || !visibleIds.has(e.to)) return false;
         if (mode === "OWNERSHIP") return OWNERSHIP_TYPES.includes(e.type);
-        if (mode === "CONTAGION") return e.riskLevel === "HIGH" || e.riskLevel === "CRITICAL";
+        if (mode === "CONTAGION") return graphRiskLevel(e.riskLevel) === "HIGH";
         return true;
       }),
     [data.edges, visibleIds, mode],
@@ -204,13 +203,12 @@ export function RelationshipGraph({
     return base;
   };
 
-  const edgeColor = (e: GraphEdge) =>
-    mode === "RELATIONSHIP" || mode === "OWNERSHIP" ? "var(--border-strong)" : riskStyle(e.riskLevel).color;
+  const hasUnscoredEdges = visibleEdges.some((edge) => edge.riskScore == null);
 
   const nodeColor = (n: GraphNode) =>
     layout === "clusters" && n.id !== data.centerId && n.level === "LEVEL_1"
       ? "#eab308"
-      : mode === "RELATIONSHIP" ? "var(--chart-1)" : riskStyle(n.riskLevel).color;
+      : mode === "RELATIONSHIP" ? "var(--chart-1)" : graphRiskStyle(n.riskLevel).color;
 
   const fit = () => {
     setZoom(1);
@@ -293,14 +291,16 @@ export function RelationshipGraph({
             const my = (p1.y + p2.y) / 2 + (parallelIndex - (parallel.length - 1) / 2) * 23;
             const active = hovered === e.id;
             const directConnection = e.from === data.centerId || e.to === data.centerId;
+            const riskWeight = (e.riskScore ?? 0) / 100;
+            const edgeStyle = graphRiskStyle(e.riskScore == null ? "UNKNOWN" : e.riskLevel);
             const width =
               mode === "RELATIONSHIP" && directConnection
-                ? 1.5 + Math.max(0, Math.min(1, e.strength)) * 7
+                ? 1.5 + riskWeight * 7
                 : mode === "EXPOSURE"
-                ? 1 + (e.strength * 5)
+                ? 1 + riskWeight * 5
                 : mode === "CONTAGION"
-                  ? 1.5 + e.strength * 3.5
-                  : 1 + e.strength * 1.6;
+                  ? 1.5 + riskWeight * 3.5
+                  : 1 + riskWeight * 1.6;
             return (
               <g key={e.id} onMouseEnter={() => setHovered(e.id)} onMouseLeave={() => setHovered(null)}>
                 <line
@@ -308,15 +308,15 @@ export function RelationshipGraph({
                   y1={p1.y}
                   x2={p2.x}
                   y2={p2.y}
-                  stroke={edgeColor(e)}
+                  stroke={edgeStyle.color}
                   strokeWidth={active ? width + 2 : width}
                   vectorEffect="non-scaling-stroke"
-                  strokeOpacity={active ? 0.95 : 0.55}
+                  strokeOpacity={active ? 1 : 0.8}
                   strokeDasharray={e.type === "DEPENDS ON" ? "6 5" : undefined}
                   className="cursor-pointer"
                   onClick={() => { if (!suppressClick.current) onSelectEdge?.(e); }}
                 />
-                <title>{`${e.type} · Strength: ${Math.round(e.strength * 100)}%`}</title>
+                <title>{`${e.type} · Risk score ${formatRelationshipRisk(e.riskScore)}`}</title>
                 {(!branchLayout || active) && (
                   <>
                     <rect
@@ -349,6 +349,7 @@ export function RelationshipGraph({
             const color = nodeColor(n);
             const Icon = entityIcon[n.entityType];
             const isCenter = n.id === data.centerId;
+            const labelLines = n.label.match(/.{1,25}(?:\s|$)|\S+/g) ?? [n.label];
             return (
               <g
                 key={n.id}
@@ -388,13 +389,13 @@ export function RelationshipGraph({
                   textAnchor="middle"
                   className="fill-[var(--foreground)] text-[11.5px] font-semibold"
                 >
-                  {n.label.match(/.{1,25}(?:\s|$)|\S+/g)?.map((line, index) => (
+                  {labelLines.map((line, index) => (
                     <tspan key={index} x={x} dy={index === 0 ? 0 : 14}>{line.trim()}</tspan>
                   ))}
                 </text>
                 <text
                   x={x}
-                  y={y + r + 28 + (Math.ceil(n.label.length / 25) - 1) * 14}
+                  y={y + r + 15 + labelLines.length * 14}
                   textAnchor="middle"
                   className="fill-[var(--muted-foreground)] text-[10px]"
                   style={{ letterSpacing: "0.08em", textTransform: "uppercase" }}
@@ -410,14 +411,15 @@ export function RelationshipGraph({
       </div>
 
       <div className="pointer-events-none absolute bottom-3 left-4 flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
-        <span>Scroll to zoom · Drag to pan{mode === "RELATIONSHIP" ? " · Thicker center links = stronger relationships" : ""}</span>
+        <span>Scroll to zoom · Drag to pan</span>
         <span className="font-semibold uppercase tracking-wider">
           {visibleNodes.length} entities · {visibleEdges.length} relationships
         </span>
-        {(["LOW", "MODERATE", "HIGH", "CRITICAL"] as const).map((l) => (
-          <span key={l} className="inline-flex items-center gap-1.5">
-            <span className={cn("size-2 rounded-full", riskStyle(l).dot)} />
-            {l}
+        <span className="font-medium">Line risk</span>
+        {GRAPH_RISK_LEVELS.filter((level) => level !== "UNKNOWN" || hasUnscoredEdges).map((level) => (
+          <span key={level} className="inline-flex items-center gap-1.5">
+            <span className={cn("h-0.5 w-4 rounded-full", graphRiskStyle(level).dot)} />
+            {level === "UNKNOWN" ? "Unscored" : graphRiskStyle(level).label}
           </span>
         ))}
       </div>

@@ -44,6 +44,11 @@ class CanonicalEntity(BaseModel):
     primary_group_id: str | None = None
     status: str = "ACTIVE"
     source_record_ids: list[str] = Field(default_factory=list)
+    addresses: list[dict[str, str]] = Field(default_factory=list)
+    shared_contact: dict[str, str] = Field(default_factory=dict)
+    # Extra Senzing attributes the entity holds, such as a facility ID or policy ID it has in common with another entity.
+    identifiers: list[dict[str, str]] = Field(default_factory=list)
+    sanctions_record_id: str | None = None
     entity_resolution_confidence: float | None = Field(default=None, ge=0, le=100)
     data_classification: str = "INTERNAL"
     provenance: str = "DEMO"
@@ -78,6 +83,7 @@ class Relationship(BaseModel):
     source_quality: float = Field(default=0, ge=0, le=100)
     data_freshness: float = Field(default=0, ge=0, le=100)
     verification_status: float = Field(default=0, ge=0, le=100)
+    relationship_risk_score: float | None = Field(default=None, ge=0, le=100)
     effective_from: date | None = None
     effective_to: date | None = None
     observation_window_start: date | None = None
@@ -87,6 +93,8 @@ class Relationship(BaseModel):
     calculation_run_id: str | None = None
     dependency_key: str | None = None
     provenance: str = "DEMO"
+    # How the relationship was found: the Senzing link it rests on and the rule that typed it.
+    discovery: dict | None = None
 
     @model_validator(mode="after")
     def valid_dates(self):

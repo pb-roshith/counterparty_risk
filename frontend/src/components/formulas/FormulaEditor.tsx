@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import type { WorkoutStep } from "@/types/risk";
-import { fetchFormulaHistory, fetchFormulas, type FormulaEntry, type FormulaVersion, resetFormulas, saveFormulas, type FormulaCatalog, type FormulaParameter, type FormulaText } from "@/lib/api";
+import { fetchFormulaHistory, fetchFormulas, formulaModelUrl, type FormulaEntry, type FormulaVersion, resetFormulas, saveFormulas, type FormulaCatalog, type FormulaParameter, type FormulaText } from "@/lib/api";
 import { FormulaBuilder } from "@/components/formulas/FormulaBuilder";
 import { VariablesPanel } from "@/components/formulas/VariablesPanel";
 import { Section } from "@/components/common/primitives";
@@ -13,12 +13,12 @@ const SUM_TOLERANCE = 1e-6;
 const VARIABLES_TAB = "variables";
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const TABS: { id: string; label: string; sections: string[] }[] = [
+export const TABS: { id: string; label: string; sections: string[] }[] = [
   { id: "risk", label: "Risk scores", sections: ["Overall risk", "Category scores"] },
   { id: "contagion", label: "Contagion", sections: ["Contagion"] },
   { id: "early", label: "Early warning", sections: ["Early warning"] },
-  { id: "relationships", label: "Relationships", sections: ["Relationship scores (editable weights)", "Relationship parameter formulas and rating scales"] },
-  { id: "rules", label: "Rules & bands", sections: ["Fixed rules and bands"] },
+  { id: "relationships", label: "Relationships", sections: ["Relationship graph scoring", "Relationship scores (editable weights)", "Relationship parameter formulas and rating scales"] },
+  { id: "rules", label: "Rules & bands", sections: ["Fixed rules and bands", "Manufactured inputs"] },
   { id: VARIABLES_TAB, label: "Variables", sections: [] },
 ];
 
@@ -288,6 +288,11 @@ export function FormulaEditor() {
                       ))}
                       {formula.id.startsWith("variable:") && <p className="mt-1 text-xs text-muted-foreground">Generated demo data · read only</p>}
                       {formula.details && <p className="mt-1 break-words text-xs text-muted-foreground">{formula.details}</p>}
+                      {formula.model && (
+                        <a href={formulaModelUrl(formula.model)} className="mt-1 inline-block text-xs font-medium text-primary hover:underline">
+                          {formula.model.startsWith("custom-") ? "Download custom JDM" : "Download JDM"}
+                        </a>
+                      )}
                     </div>
                     {editable && (
                       <button
