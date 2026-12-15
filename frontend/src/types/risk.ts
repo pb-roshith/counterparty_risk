@@ -338,6 +338,8 @@ export interface ContagionPath {
     entityName: string;
     entityType: EntityType;
     relationshipType?: string | undefined;
+    relationshipRiskScore?: number | undefined;
+    relationshipRiskLevel?: RiskLevel | undefined;
   }>;
   transmissionChannel: string;
   exposure: Money;

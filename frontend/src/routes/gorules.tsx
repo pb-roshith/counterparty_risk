@@ -10,7 +10,6 @@ import { fetchFormulas, type FormulaCatalog } from "@/lib/api";
 import { ancestorKeys, buildTree, filterTree, type TreeNode } from "@/lib/gorules-groups";
 import { FormulaNavContext, FormulaView } from "@/components/rules/formula-view";
 import { Variables } from "@/components/rules/variables-view";
-import { Rules, modelNames } from "@/components/rules/rules-view";
 
 // Sidebar icons: a folder (pink) for a group of groups, a component (blue) for a group of items, a story bookmark (teal) for an item.
 const isLeaf = (n: TreeNode) => !n.children;
@@ -49,7 +48,7 @@ function Tree({ nodes, selected, open, forceOpen, onToggle, onSelect, depth = 1 
   );
 }
 
-/** Rule Management: browse and edit the formulas, variables and decision models behind the scores. */
+/** Rules Management: browse and edit the formulas, and variables behind the scores. */
 export function GoRulesPage() {
   const [params, setParams] = useSearchParams();
   const [catalog, setCatalog] = useState<FormulaCatalog | null>(null);
@@ -69,32 +68,19 @@ export function GoRulesPage() {
   useEffect(() => { if (requested) setOpen((o) => new Set([...o, ...ancestorKeys(tree, requested)])); }, [tree]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selected = requested ?? "";
-  const model = modelNames.includes(params.get("model") ?? "") ? params.get("model")! : modelNames[0]!;
   const select = (view: string) => { reveal(view); setParams((p) => { const next = new URLSearchParams(p); next.set("view", view); return next; }); };
-  const selectModel = (name: string) => setParams((p) => { const next = new URLSearchParams(p); next.set("model", name); return next; });
 
   const [kind, value = ""] = [selected.slice(0, selected.indexOf(":")), selected.slice(selected.indexOf(":") + 1)];
   let content: React.ReactNode;
   if (kind === "formula") content = <FormulaView key={value} formulaId={value} />;
   else if (kind === "variables") content = <Variables key={value} kind={value === "dynamic" ? "dynamic" : "static"} search="" />;
-  else if (kind === "models") {
-    content = (
-      <div className="space-y-3">
-        <label className="flex items-center gap-2 text-xs">Model
-          <select value={model} onChange={(e) => selectModel(e.target.value)} className="h-8 rounded-md border border-input bg-transparent px-2 text-sm">
-            {modelNames.map((m) => <option key={m} value={m}>{m}</option>)}
-          </select>
-        </label>
-        <Rules key={`${model}-${value}`} model={model} view={value === "tables" ? "tables" : "graph"} />
-      </div>
-    );
-  } else {
+  else {
     // Nothing is selected until the user opens an item.
     content = (
       <div className="flex min-h-[60vh] flex-col items-center justify-center gap-2 text-center">
-        <h1 className="text-2xl font-semibold">Rule Management</h1>
+        <h1 className="text-2xl font-semibold">Rules Management</h1>
         <p className="max-w-md text-sm text-muted-foreground">
-          Select a formula, variable set or decision model from the panel on the left to view and manage it.
+          Select a formula or variable set from the panel on the left to view and manage it.
         </p>
       </div>
     );

@@ -12,7 +12,6 @@ const ExposurePage = lazy(() => import("@/routes/exposure").then((m) => ({ defau
 const AssetsPage = lazy(() => import("@/routes/assets").then((m) => ({ default: m.AssetsPage })));
 const ContagionPage = lazy(() => import("@/routes/contagion").then((m) => ({ default: m.ContagionPage })));
 const EarlyWarningPage = lazy(() => import("@/routes/early-warning").then((m) => ({ default: m.EarlyWarningPage })));
-const FormulasPage = lazy(() => import("@/routes/formulas").then((m) => ({ default: m.FormulasPage })));
 const GoRulesPage = lazy(() => import("@/routes/gorules").then((m) => ({ default: m.GoRulesPage })));
 const ManufactureDataPage = lazy(() => import("@/routes/manufacture-data").then((m) => ({ default: m.ManufactureDataPage })));
 
@@ -25,8 +24,7 @@ const titles: Record<string, string> = {
   "/assets": "Assets & Recovery",
   "/contagion": "Contagion Risk",
   "/early-warning": "Early Warning Indicators",
-  "/formulas": "Formulas",
-  "/gorules": "Rule Management",
+  "/gorules": "Rules Management",
   "/manufacture-data": "Manufacture Data",
 };
 
@@ -70,7 +68,6 @@ function PortfolioContent() {
           <Route path="/assets" element={<AssetsPage />} />
           <Route path="/contagion" element={<ContagionPage />} />
           <Route path="/early-warning" element={<EarlyWarningPage />} />
-          <Route path="/formulas" element={<FormulasPage />} />
           <Route path="/gorules" element={<GoRulesPage />} />
           <Route path="/manufacture-data" element={<ManufactureDataPage />} />
           <Route path="*" element={<NotFoundPage />} />

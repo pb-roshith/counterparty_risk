@@ -12,7 +12,6 @@ import {
   DatabaseZap,
   ShieldAlert,
   Signal,
-  Sigma,
   Vault,
   Wallet,
   Workflow,
@@ -46,8 +45,7 @@ const nav = [
   { to: "/assets", label: "Assets & Recovery", icon: Vault },
   { to: "/contagion", label: "Contagion Risk", icon: ShieldAlert },
   { to: "/early-warning", label: "Early Warning Indicators", icon: Signal },
-  { to: "/formulas", label: "Formulas", icon: Sigma },
-  { to: "/gorules", label: "Rule Management", icon: Workflow },
+  { to: "/gorules", label: "Rules Management", icon: Workflow },
   { to: "/manufacture-data", label: "Manufacture Data", icon: DatabaseZap },
 ] as const;
 
@@ -135,7 +133,7 @@ function SidebarBrand() {
 function CompanyContextBar() {
   const { company, dossier, counterparties, setSelectorOpen } = useAppState();
   const pathname = useLocation().pathname;
-  if (pathname.startsWith("/counterparties") || pathname.startsWith("/formulas") || pathname.startsWith("/gorules") || pathname.startsWith("/manufacture-data")) return null;
+  if (pathname.startsWith("/counterparties") || pathname.startsWith("/gorules") || pathname.startsWith("/manufacture-data")) return null;
   if (counterparties.length === 0) return <div className="border-b border-border bg-surface px-4 py-3 text-sm text-muted-foreground lg:px-6">No counterparty selected</div>;
   const s = riskStyle(company.riskLevel);
 

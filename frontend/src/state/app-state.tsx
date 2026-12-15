@@ -16,6 +16,7 @@ import type { Company, ContagionPath, CounterpartyDossier, Provenance, RiskLevel
 function twoHopPaths(record: ManufacturedCounterparty): ContagionPath[] {
   const center = record.company.id;
   const nodes = new Map((record.graph_data?.nodes ?? []).map((node) => [node.id, node]));
+  const edges = new Map((record.graph_data?.edges ?? []).map((edge) => [edge.relationshipId, edge]));
   const direct = new Map(record.relationships?.filter((relation) => relation.level === "LEVEL_1")
     .map((relation) => [relation.entityA === center ? relation.entityB : relation.entityA, relation]) ?? []);
   return (record.relationships ?? []).filter((relation) => relation.level === "LEVEL_2").flatMap((relation) => {
@@ -29,8 +30,14 @@ function twoHopPaths(record: ManufacturedCounterparty): ContagionPath[] {
       id: relation.relationshipId,
       hops: [
         { entityId: center, entityName: record.company.name, entityType: "COMPANY" as const },
-        { entityId: middleId, entityName: middle.label, entityType: middle.entityType, relationshipType: first.type },
-        { entityId: endId, entityName: end.label, entityType: end.entityType, relationshipType: relation.type },
+        {
+          entityId: middleId, entityName: middle.label, entityType: middle.entityType, relationshipType: first.type,
+          relationshipRiskScore: first.riskScore, relationshipRiskLevel: edges.get(first.relationshipId)?.riskLevel,
+        },
+        {
+          entityId: endId, entityName: end.label, entityType: end.entityType, relationshipType: relation.type,
+          relationshipRiskScore: relation.riskScore, relationshipRiskLevel: edges.get(relation.relationshipId)?.riskLevel,
+        },
       ],
       transmissionChannel: `${first.type} → ${relation.type}`,
       exposure: { amount: Math.min(first.exposure?.amount ?? 0, relation.exposure?.amount ?? 0), currency: "INR" as const, unit: "Cr" as const },

@@ -1,7 +1,7 @@
 import type { FormulaCatalog } from "@/lib/api";
 
 export interface TreeNode {
-  /** Unique key; also the value kept in the URL: `formula:<id>`, `variables:static|dynamic`, `models:graph|tables`. */
+  /** Unique key; also the value kept in the URL: `formula:<id>`, `variables:static|dynamic`. */
   key: string;
   label: string;
   children?: TreeNode[];
@@ -35,7 +35,6 @@ export function buildTree(catalog: FormulaCatalog | null): TreeNode[] {
   return [
     { key: "group:Formulas", label: "Formulas", children: formulas },
     { key: "group:Variables", label: "Variables", children: [{ key: "variables:static", label: "Static variables" }, { key: "variables:dynamic", label: "Dynamic variables" }] },
-    { key: "group:Decision models", label: "Decision models", children: [{ key: "models:graph", label: "Graph" }, { key: "models:tables", label: "Tables" }] },
   ];
 }
 
