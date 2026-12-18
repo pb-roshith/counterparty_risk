@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol
 
 from app.configuration.registry import taxonomy
 
@@ -24,12 +23,6 @@ class RelationshipCandidate:
 @dataclass
 class DetectionContext:
     assertions: list[dict]
-
-
-class RelationshipDetector(Protocol):
-    code: str
-    enabled: bool
-    def detect(self, context: DetectionContext) -> list[RelationshipCandidate]: ...
 
 
 @dataclass

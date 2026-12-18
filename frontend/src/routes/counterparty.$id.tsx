@@ -28,6 +28,93 @@ const senzingLabels: Record<string, string> = {
   ADDR_COUNTRY: "Address country", LINKEDIN: "LinkedIn",
 };
 
+const senzingLabel = (key: string) =>
+  senzingLabels[key] ?? key.toLowerCase().replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
+
+type SenzingFeature = Record<string, string | number | boolean>;
+
+const senzingGroups: { title: string; test: (key: string) => boolean }[] = [
+  { title: "Identity", test: (k) => k.startsWith("NAME_") },
+  { title: "Registration & identifiers", test: (k) => /^(LEI|DUNS|NATIONAL_ID|TAX_ID|REGISTRATION)/.test(k) },
+  { title: "Address", test: (k) => k.startsWith("ADDR_") },
+  { title: "Contact & web", test: (k) => /^(PHONE|WEBSITE|EMAIL|LINKEDIN|FAX)/.test(k) },
+];
+
+function Field({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+  return (
+    <div className="min-w-0 rounded-md border bg-muted/30 px-3 py-2">
+      <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{label}</div>
+      <div className={`mt-0.5 break-words text-sm ${mono ? "font-mono" : "font-medium"}`}>{value}</div>
+    </div>
+  );
+}
+
+function SenzingGroup({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="space-y-2">
+      <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{title}</h4>
+      {children}
+    </div>
+  );
+}
+
+function SenzingBody({ details }: { details: CounterpartySenzingDetails }) {
+  const features = details.record.FEATURES as SenzingFeature[];
+  const grouped = senzingGroups.map((group) => ({
+    title: group.title,
+    fields: features.flatMap((f) => Object.entries(f).filter(([k]) => group.test(k))),
+  }));
+  const claimed = (key: string) => senzingGroups.some((g) => g.test(key));
+  // Linking identifiers: an id number is paired with its type, e.g. "Facility ID · FAC-001".
+  const linking = features.flatMap((f) => {
+    const number = f["OTHER_ID_NUMBER"];
+    if (number === undefined) return [];
+    return [{ type: String(f["OTHER_ID_TYPE"] ?? "OTHER_ID"), number: String(number) }];
+  });
+  const linkingByType = new Map<string, string[]>();
+  for (const { type, number } of linking) linkingByType.set(type, [...(linkingByType.get(type) ?? []), number]);
+  const other = features.flatMap((f) => Object.entries(f).filter(([k]) => !claimed(k) && !k.startsWith("OTHER_ID")));
+
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        <Field label="Senzing entity ID" value={details.senzing_entity_id} mono />
+        <Field label="Data source" value={details.record.DATA_SOURCE} />
+        <Field label="Source record ID" value={details.record.RECORD_ID} mono />
+        {details.record.SYNTHETIC_DATA && <Field label="Data type" value="Synthetic" />}
+      </div>
+      {grouped.filter((g) => g.fields.length > 0).map((g) => (
+        <SenzingGroup key={g.title} title={g.title}>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {g.fields.map(([key, value], i) => <Field key={`${key}-${i}`} label={senzingLabel(key)} value={String(value)} />)}
+          </div>
+        </SenzingGroup>
+      ))}
+      {linkingByType.size > 0 && (
+        <SenzingGroup title="Linking identifiers">
+          <div className="space-y-2">
+            {[...linkingByType.entries()].map(([type, numbers]) => (
+              <div key={type} className="flex flex-wrap items-center gap-2">
+                <span className="w-40 shrink-0 text-sm text-muted-foreground">{senzingLabel(type)}</span>
+                {numbers.map((n) => (
+                  <span key={n} className="break-all rounded-full border bg-muted/40 px-2.5 py-0.5 font-mono text-xs">{n}</span>
+                ))}
+              </div>
+            ))}
+          </div>
+        </SenzingGroup>
+      )}
+      {other.length > 0 && (
+        <SenzingGroup title="Other">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {other.map(([key, value], i) => <Field key={`${key}-${i}`} label={senzingLabel(key)} value={String(value)} />)}
+          </div>
+        </SenzingGroup>
+      )}
+    </div>
+  );
+}
+
 function SenzingDetails({ id }: { id: string }) {
   const [details, setDetails] = useState<CounterpartySenzingDetails | null | undefined>();
   const [error, setError] = useState("");
@@ -49,16 +136,7 @@ function SenzingDetails({ id }: { id: string }) {
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p>
         : details === undefined ? <p role="status" className="text-sm text-muted-foreground">Loading Senzing details…</p>
         : details === null ? <p className="text-sm text-muted-foreground">No Senzing record is available for this counterparty.</p>
-        : <KeyValueList columns={2} items={[
-            { label: "Senzing entity ID", value: details.senzing_entity_id },
-            { label: "Data source", value: details.record.DATA_SOURCE },
-            { label: "Source record ID", value: details.record.RECORD_ID },
-            ...(details.record.SYNTHETIC_DATA ? [{ label: "Data type", value: "Synthetic" }] : []),
-            ...details.record.FEATURES.flatMap((feature) => Object.entries(feature).map(([key, value]) => ({
-              label: senzingLabels[key] ?? key.toLowerCase().replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase()),
-              value: String(value),
-            }))),
-          ]} />}
+        : <SenzingBody details={details} />}
     </Section>
   );
 }

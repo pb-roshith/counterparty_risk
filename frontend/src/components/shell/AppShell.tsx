@@ -1,8 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
 import {
-  AlertTriangle,
-  Bell,
   Building2,
   ChevronsUpDown,
   Gauge,
@@ -20,15 +18,6 @@ import {
 import { cn } from "@/lib/utils";
 import { riskStyle } from "@/lib/risk";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { DemoBadge, RiskBadge } from "@/components/common/primitives";
 import { CounterpartySelector } from "@/components/shell/CounterpartySelector";
 import { GlobalSearch } from "@/components/shell/GlobalSearch";
@@ -185,7 +174,6 @@ function CompanyContextBar() {
 
 function TopHeader() {
   const [searchOpen, setSearchOpen] = useState(false);
-  const { counterparties } = useAppState();
 
   return (
     <header className="sticky top-0 z-30 border-b border-border bg-surface/95 backdrop-blur">

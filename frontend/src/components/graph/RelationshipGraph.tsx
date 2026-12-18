@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Banknote,
   Boxes,
@@ -75,13 +75,14 @@ export function RelationshipGraph({
   layout?: "radial" | "clusters";
   className?: string;
 }) {
-  const [zoom, setZoom] = useState(layout === "clusters" ? 1.8 : 1);
+  const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [hovered, setHovered] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const suppressClick = useRef(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const graphRef = useRef<SVGGElement | null>(null);
 
   useEffect(() => {
     const svg = svgRef.current;
@@ -210,10 +211,23 @@ export function RelationshipGraph({
       ? "#eab308"
       : mode === "RELATIONSHIP" ? "var(--chart-1)" : graphRiskStyle(n.riskLevel).color;
 
-  const fit = () => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  };
+  const fit = useCallback(() => {
+    const bounds = layout === "clusters" ? graphRef.current?.getBBox() : undefined;
+    // Leave space around the graph for labels and the viewport controls.
+    const padding = 48;
+    const fittedZoom = bounds
+      ? Math.min(1, W / (bounds.width + padding * 2), H / (bounds.height + padding * 2))
+      : 1;
+    setZoom(fittedZoom);
+    setPan(bounds ? {
+      x: (W / 2 - bounds.x - bounds.width / 2) * fittedZoom,
+      y: (H / 2 - bounds.y - bounds.height / 2) * fittedZoom,
+    } : { x: 0, y: 0 });
+  }, [layout, W, H]);
+
+  useLayoutEffect(() => {
+    if (layout === "clusters" && !collapsed) fit();
+  }, [fit, layout, positions, collapsed]);
 
   return (
     <div className={cn("relative overflow-hidden rounded-lg border border-border bg-surface", className)}>
@@ -231,7 +245,7 @@ export function RelationshipGraph({
           <Button variant="ghost" size="icon" className="!size-8 shrink-0 rounded-none border-t border-border p-0" onClick={fit} aria-label="Fit to screen">
             <Maximize2 className="size-4" />
           </Button>
-          <Button variant="ghost" size="icon" className="!size-8 shrink-0 rounded-none border-t border-border p-0" onClick={() => { setZoom(layout === "clusters" ? 1.8 : 1); setPan({ x: 0, y: 0 }); setCollapsed(false); }} aria-label="Reset">
+          <Button variant="ghost" size="icon" className="!size-8 shrink-0 rounded-none border-t border-border p-0" onClick={() => { fit(); setCollapsed(false); }} aria-label="Reset">
             <RotateCcw className="size-4" />
           </Button>
         </div>
@@ -276,7 +290,7 @@ export function RelationshipGraph({
         onPointerCancel={() => { drag.current = null; }}
         onDoubleClick={() => setZoom((value) => Math.min(12, value * 1.5))}
       >
-        <g transform={`translate(${W / 2 + pan.x} ${H / 2 + pan.y}) scale(${zoom}) translate(${-W / 2} ${-H / 2})`}>
+        <g ref={graphRef} transform={`translate(${W / 2 + pan.x} ${H / 2 + pan.y}) scale(${zoom}) translate(${-W / 2} ${-H / 2})`}>
           {visibleEdges.map((e) => {
             const a = visibleNodes.find((n) => n.id === e.from);
             const b = visibleNodes.find((n) => n.id === e.to);

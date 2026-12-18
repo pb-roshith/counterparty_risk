@@ -3,17 +3,9 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from datetime import date
 from math import prod
-from typing import Protocol
 
 from app.models import CanonicalEntity, Evidence, Relationship
 from app.scoring.engine import confidence_score
-
-
-class GraphRepository(Protocol):
-    def upsert_entity(self, entity: CanonicalEntity) -> None: ...
-    def upsert_relationship(self, relationship: Relationship) -> None: ...
-    def connections(self, entity_id: str, max_depth: int = 2, as_of: date | None = None) -> list[dict]: ...
-    def paths(self, source_id: str, target_id: str, max_depth: int = 2, as_of: date | None = None, include_alternatives: bool = False) -> list[dict]: ...
 
 
 class MemoryGraphRepository:

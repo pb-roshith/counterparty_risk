@@ -12,7 +12,6 @@ import re
 DATA_SOURCE = "MFG_COUNTERPARTIES"
 IDENTITY_KINDS = {"NATIONAL_ID_NUMBER": "NATIONAL_ID", "LEI_NUMBER": "LEI", "TAX_ID_NUMBER": "TAX_ID",
                   "DUNS_NUMBER": "DUNS"}
-CONTACT_KINDS = {"PHONE_NUMBER": "PHONE", "WEBSITE_ADDRESS": "WEBSITE", "EMAIL_ADDRESS": "EMAIL"}
 
 
 def senzing_records(record: dict) -> list[tuple[dict, dict]]:

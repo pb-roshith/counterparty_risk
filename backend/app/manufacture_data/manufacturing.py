@@ -26,10 +26,6 @@ SECTORS = (("Infrastructure & Construction", "Civil Engineering"), ("Energy & Ut
            ("Transport & Logistics", "Freight Transport"), ("Healthcare", "Pharmaceuticals"),
            ("Manufacturing", "Industrial Equipment"), ("Consumer Staples", "Food Processing"))
 COUNTRIES = ("India", "Singapore", "United Kingdom", "United Arab Emirates")
-COUNTRY_RISK = {"India": 38, "Singapore": 18, "United Kingdom": 24, "United Arab Emirates": 33}
-SECTOR_STRESS = {"Infrastructure & Construction": 62, "Energy & Utilities": 43,
-                 "Transport & Logistics": 52, "Healthcare": 28, "Manufacturing": 47,
-                 "Consumer Staples": 31}
 SECTOR_SUFFIX = {"Infrastructure & Construction": "Infrastructure", "Energy & Utilities": "Energy",
                  "Transport & Logistics": "Logistics", "Healthcare": "Pharma",
                  "Manufacturing": "Industries", "Consumer Staples": "Foods"}
