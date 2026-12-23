@@ -160,6 +160,11 @@ async def lifespan(app: FastAPI):
         exposure_by_id = {item.exposure_id: item for item in [*exposures, *stored_exposures]}
         app.state.services = Services(graph, neo4j, resolver, metadata,
                                       list(exposure_by_id.values()), {**risk_inputs, **metadata.risk_inputs()})
+        # Records generated before a formula change keep its old text; re-derive them once.
+        if any("path_risk_score" not in (record.get("category_scores", {}).get("Contagion") or {}).get("formula", "path_risk_score")
+               for record in manufactured):
+            logger.info("Recalculated %d stored counterparties for the current formulas.",
+                        recalculate_all(app.state.services, _risk_summary))
         yield
     finally:
         try:

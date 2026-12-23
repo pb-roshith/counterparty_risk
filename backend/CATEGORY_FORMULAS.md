@@ -7,7 +7,7 @@ These are illustrative formulas for the demo and manufactured counterparties. Th
 | Credit | 45% × clipped net debt/EBITDA relative to 8× + 35% × clipped interest-cover shortfall relative to 4× + 20% × clipped covenant-headroom shortfall relative to 30% |
 | Default | Clip(PD / 20% × 100) |
 | Exposure | Clip(EAD / approved limit × 100) |
-| Contagion | 60% × clipped connected EAD / own EAD + 40% × dependency score; manufactured records include a synthetic supplier dependency and its exposure |
+| Contagion | 50% × clipped connected EAD / own EAD + 25% × dependency score + 25% × path risk score (exposure-weighted mean, over counterparty → Level 1 → Level 2 paths, of the average of the two edge risk scores); manufactured records include a synthetic supplier dependency and its exposure |
 | Recovery | Clip((EAD − estimated recovery) / EAD × 100) |
 | Country | Supplied synthetic country risk index |
 | Sector | Supplied synthetic sector stress index |

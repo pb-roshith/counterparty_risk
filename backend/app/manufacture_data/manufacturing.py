@@ -12,7 +12,7 @@ from app.exposure.service import expected_loss
 from app.models import CanonicalEntity, Evidence, Exposure, Relationship, ScoreInputs
 from app.scoring.engine import suggest_parameter_rating
 from app.scoring.graph_risk import address_counts
-from app.manufacture_data.synthetic_model import MODEL_VERSION, calculate_all_scores, level, make_risk_cards, make_risk_drivers, net_exposure, systemic_importance
+from app.manufacture_data.synthetic_model import MODEL_VERSION, calculate_all_scores, level, make_risk_cards, make_risk_drivers, net_exposure, path_risk_score, score_categories, systemic_importance
 from app.manufacture_data.relationship_evidence import LEGAL_SUFFIXES, related_name, relationship_attributes
 from app.manufacture_data.relationships import build_relationship_network, plan_relationship_network
 from app.manufacture_data.exposure_assets import enrich_record
@@ -151,9 +151,26 @@ def finalize_counterparty(record: dict, links: list[dict], rng: random.Random | 
     """
     rng = rng or random.SystemRandom()
     generated = enrich_record(build_relationship_network(record, discover_relationships(record, links), counts), rng)
+    _apply_path_risk(generated)
     generated["early_warning_previous_inputs"] = generate_previous_inputs(generated, rng)
     generated["early_warning_indicators"] = generate_indicators(generated, rng)
     return generated
+
+
+def _apply_path_risk(record: dict) -> None:
+    """Feed the edge risk scores into the Contagion category.
+
+    Each counterparty → Level 1 → Level 2 path scores the mean of its two edge scores. The exposure-weighted
+    average over all paths is the `path_risk_score` input of the Contagion formula.
+    """
+    score = path_risk_score(record)
+    if score is None:
+        return
+    metrics = record["metrics"]
+    metrics["path_risk_score"] = score
+    categories = score_categories(metrics)
+    record.update(category_scores=categories, risks=make_risk_cards(categories, record["generated_at"]),
+                  risk_drivers=make_risk_drivers(categories))
 
 
 def generate_counterparties(count: int) -> tuple[str, list[dict]]:

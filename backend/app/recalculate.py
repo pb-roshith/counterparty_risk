@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from app.manufacture_data.indicators import generate_indicators
 from app.manufacture_data.synthetic_model import (category_components, level, make_risk_cards, make_risk_drivers,
-                                                  score_categories, systemic_importance)
+                                                  path_risk_score, score_categories, systemic_importance)
 
 
 def recalculate_all(services, risk_summary) -> int:
@@ -17,7 +17,8 @@ def recalculate_all(services, risk_summary) -> int:
         metrics = record.get("metrics")
         if not metrics or entity_id not in services.risk_inputs:
             continue
-        categories = score_categories(metrics)
+        score = path_risk_score(record)
+        categories = score_categories({**metrics, **({} if score is None else {"path_risk_score": score})})
         components = category_components(categories)
         inputs = services.risk_inputs[entity_id].model_copy(update=components)
         services.risk_inputs[entity_id] = inputs

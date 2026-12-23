@@ -33,7 +33,8 @@ _LOCAL = [
     ("credit.w_leverage", .45, 0, 1, "credit"), ("credit.w_cover", .35, 0, 1, "credit"), ("credit.w_covenant", .20, 0, 1, "credit"),
     ("credit.leverage_cap", 8, .01, 100, None), ("credit.cover_floor", 4, .01, 100, None), ("credit.covenant_ref", .30, .01, 1, None),
     ("default.pd_cap", .20, .001, 1, None),
-    ("contagion_cat.w_connected", .60, 0, 1, "contagion_cat"), ("contagion_cat.w_dependency", .40, 0, 1, "contagion_cat"),
+    ("contagion_cat.w_connected", .50, 0, 1, "contagion_cat"), ("contagion_cat.w_dependency", .25, 0, 1, "contagion_cat"),
+    ("contagion_cat.w_path", .25, 0, 1, "contagion_cat"),
     ("operational.w_incident", .60, 0, 1, "operational"), ("operational.w_critical", .40, 0, 1, "operational"),
     ("liquidity.w_cash", .60, 0, 1, "liquidity"), ("liquidity.w_current", .40, 0, 1, "liquidity"),
     ("liquidity.current_ratio_ref", 2, .01, 20, None),
@@ -201,7 +202,7 @@ _CATEGORY_DEFAULTS = {
     "Credit": "{credit.w_leverage} * clip(100 * ratio(max(0, debt - cash), ebitda) / {credit.leverage_cap}) + {credit.w_cover} * clip(100 * (1 - interest_cover / {credit.cover_floor})) + {credit.w_covenant} * clip(100 * (1 - covenant_headroom / {credit.covenant_ref}))",
     "Default": "pd / {default.pd_cap} * 100",
     "Exposure": "ratio(ead, limit) * 100",
-    "Contagion": "{contagion_cat.w_connected} * clip(100 * ratio(connected_exposure, ead)) + {contagion_cat.w_dependency} * dependency_score",
+    "Contagion": "{contagion_cat.w_connected} * clip(100 * ratio(connected_exposure, ead)) + {contagion_cat.w_dependency} * dependency_score + {contagion_cat.w_path} * path_risk_score",
     "Recovery": "100 * (1 - ratio(estimated_recovery, ead))",
     "Country": "country_risk_index",
     "Sector": "sector_stress_index",
@@ -225,7 +226,7 @@ def _is_slot(item: dict) -> bool:
 
 _SCORE_VARIABLES = {"incident_rate", "critical_dependency", "owner_share", "ownership_complexity", "supplier_share",
                     "customer_revenue_share", "overdue_receivables_share", "open_case_index", "country_risk_index",
-                    "sector_stress_index", "dependency_score"}
+                    "sector_stress_index", "dependency_score", "path_risk_score"}
 _COMPONENTS = {"standalone": "Standalone risk", "concentration": "Concentration risk", "event": "Event risk",
                "network": "Network risk", "final": "Overall risk"}
 
@@ -771,7 +772,7 @@ _FORMULAS = [
     ("Category scores", "Default", "clip(PD ÷ {default.pd_cap} × 100)"),
     ("Category scores", "Exposure", "clip(EAD ÷ approved limit × 100)"),
     ("Category scores", "Contagion",
-     "{contagion_cat.w_connected} × clip(100 × connected exposure ÷ EAD) + {contagion_cat.w_dependency} × dependency score"),
+     "{contagion_cat.w_connected} × clip(100 × connected exposure ÷ EAD) + {contagion_cat.w_dependency} × dependency score + {contagion_cat.w_path} × path risk score"),
     ("Category scores", "Recovery", "clip(100 × (1 − estimated recovery ÷ EAD))"),
     ("Category scores", "Country", "Country risk index"),
     ("Category scores", "Sector", "Sector stress index"),
@@ -970,7 +971,8 @@ _LINKS = {
                "covenant headroom": "var:covenant_headroom"},
     "Default": {"PD": "var:pd"},
     "Exposure": {"EAD": "var:ead", "approved limit": "var:limit"},
-    "Contagion": {"connected exposure": "var:connected_exposure", "EAD": "var:ead", "dependency score": "var:dependency_score"},
+    "Contagion": {"connected exposure": "var:connected_exposure", "EAD": "var:ead", "dependency score": "var:dependency_score",
+                  "path risk score": "var:path_risk_score"},
     "Recovery": {"estimated recovery": "Estimated recovery", "EAD": "var:ead"},
     "Country": {"Country risk index": "var:country_risk_index"},
     "Sector": {"Sector stress index": "var:sector_stress_index"},

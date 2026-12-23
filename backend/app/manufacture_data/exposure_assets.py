@@ -95,6 +95,7 @@ def enrich_record(record: dict, rng: random.Random) -> dict:
              "relationshipType": relation["type"]}],
             "transmissionChannel": f"{first['type']} → {relation['type']}",
             "exposure": money(amount), "dependency": dependency,
+            "riskScore": round((first["riskScore"] + relation["riskScore"]) / 2, 2),
             "potentialImpact": f"Stress could travel from {company['name']} through {linked['label']} to {terminal['label']}.",
             "riskLevel": risk, "provenance": "DEMO"})
 

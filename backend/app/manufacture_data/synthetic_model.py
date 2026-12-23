@@ -76,6 +76,7 @@ VARIABLES = {
     "interest_cover": "Interest cover (EBITDA ÷ interest expense)", "covenant_headroom": "Covenant headroom (share of covenant limit unused)",
     "pd": "Probability of default (PD)", "short_term_debt": "Short-term debt", "current_ratio": "Current ratio (current assets ÷ current liabilities)",
     "connected_exposure": "Exposure to connected counterparties", "dependency_score": "Dependency score",
+    "path_risk_score": "Path risk score (exposure-weighted edge risk along counterparty → Level 1 → Level 2 paths)",
     "estimated_recovery": "Estimated recovery", "country_risk_index": "Country risk index", "sector_stress_index": "Sector stress index",
     "incident_rate": "Incident rate score", "critical_dependency": "Critical dependency score", "owner_share": "Largest owner share score",
     "ownership_complexity": "Ownership complexity score", "supplier_share": "Supplier concentration share",
@@ -173,12 +174,15 @@ def _workout_formulas(v: dict[str, float]) -> dict[str, tuple[str, Workout, floa
         share = w.step("Connected exposure / EAD", f"{fmt(v['connected_exposure'])} ÷ {fmt(ead)}", results["connectedShare"], 4,
                       inputs=var("connected_exposure", "ead"))
         term = w.step("Connected exposure term", f"clip(100 × {fmt(share, 4)})", results["connectedTerm"])
-        w1, w2 = P("contagion_cat.w_connected"), P("contagion_cat.w_dependency")
+        w1, w2, w3 = P("contagion_cat.w_connected"), P("contagion_cat.w_dependency"), P("contagion_cat.w_path")
+        path_score = v.get("path_risk_score", v["dependency_score"])
         term, dependency = R("contagion_cat.w_connected", term), R("contagion_cat.w_dependency", v["dependency_score"])
-        w.step("Contagion risk", f"clip({fmt(w1)} × {fmt(term)} + {fmt(w2)} × dependency score {fmt(dependency)})", cap(raw), inputs=var("dependency_score"))
+        path_term = R("contagion_cat.w_path", path_score)
+        w.step("Contagion risk", f"clip({fmt(w1)} × {fmt(term)} + {fmt(w2)} × dependency score {fmt(dependency)}"
+                                 f" + {fmt(w3)} × path risk score {fmt(path_term)})", cap(raw), inputs=var("dependency_score", "path_risk_score"))
         return raw
 
-    category("Contagion", f"{fmt(P('contagion_cat.w_connected'))}*clip(100*connected_exposure/EAD) + {fmt(P('contagion_cat.w_dependency'))}*dependency_score", contagion)
+    category("Contagion", f"{fmt(P('contagion_cat.w_connected'))}*clip(100*connected_exposure/EAD) + {fmt(P('contagion_cat.w_dependency'))}*dependency_score + {fmt(P('contagion_cat.w_path'))}*path_risk_score", contagion)
     category("Recovery", "(EAD - estimated_recovery) / EAD * 100", ratio_then(
         "Estimated recovery / EAD", v["estimated_recovery"], "estimated recovery", ead, "EAD",
         "Recovery risk", lambda r: f"clip(100 × (1 − {r}))", results["recoveryShare"], var("estimated_recovery", "ead")))
@@ -265,6 +269,28 @@ def score_categories(values: dict[str, float]) -> dict[str, dict]:
     return {category: {"score": scores[category], "level": levels[category], "formula": formula, "workout": workout.steps,
                        "model_version": MODEL_VERSION, "provenance": "DEMO"}
             for category, (formula, workout, _) in scored.items()}
+
+
+def path_risk_score(record: dict) -> float | None:
+    """Exposure-weighted mean risk of the counterparty → Level 1 → Level 2 contagion paths.
+
+    A path scores the mean of its two edge risk scores; records stored before paths carried a score
+    take it from the matching relationships. None when the record has no scored paths.
+    """
+    relations = {row["relationshipId"]: row for row in record.get("relationships") or []}
+    center = (record.get("company") or {}).get("id")
+    first = {(row["entityA"] if row["entityB"] == center else row["entityB"]): row
+             for row in relations.values() if row.get("level") == "LEVEL_1"}
+    scored = []
+    for path in record.get("contagion_paths") or []:
+        edges = (first.get(path["hops"][1]["entityId"]), relations.get(path["id"]))
+        score = path.get("riskScore")
+        if score is None and all(edges):
+            score = (edges[0]["riskScore"] + edges[1]["riskScore"]) / 2
+        if score is not None:
+            scored.append((score, path["exposure"]["amount"]))
+    weight = sum(amount for _, amount in scored)
+    return round(sum(score * amount for score, amount in scored) / weight, 2) if weight else None
 
 
 def estimate_recovery(ead: float, collateral_market_value: float, haircut: float, lgd: float) -> dict:
